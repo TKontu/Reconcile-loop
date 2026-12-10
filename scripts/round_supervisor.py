@@ -78,14 +78,12 @@ def repo_names(root: Path, config: dict[str, Any]) -> dict[str, str]:
 def is_manager(agent: dict[str, Any], config: dict[str, Any], names: dict[str, str]) -> bool:
     """The operator's loop-manager session: it watches the loop, so it never blocks a start.
 
-    Matched by its Herdr agent name (`loop-manager-<slug>`, or any name in
-    `[supervisor] manager_names`) or by a terminal title that names the loop-manager command.
+    Matched only by its Herdr agent name (`loop-manager-<slug>`, or any name in
+    `[supervisor] manager_names`). A terminal title is not enough: any session that once ran the
+    loop-manager command, a planner included, would then stop blocking a second supervisor.
     """
     wanted = {names["manager"], *config.get("supervisor", {}).get("manager_names", [])}
-    if agent.get("name") in wanted:
-        return True
-    title = str(agent.get("terminal_title_stripped") or agent.get("terminal_title") or "")
-    return "loop-manager" in title.lower()
+    return agent.get("name") in wanted
 
 
 CONFIG = project_config()

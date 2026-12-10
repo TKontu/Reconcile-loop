@@ -336,17 +336,16 @@ class StateTests(unittest.TestCase):
     def test_preflight_exempts_the_loop_manager_session(self):
         env = {"HERDR_ENV": "1", "HERDR_PANE_ID": "me", "HERDR_WORKSPACE_ID": "w1"}
         base = {"agent": "claude", "cwd": str(rs.ROOT), "pane_id": "p1", "agent_status": "working"}
-        managers = [
-            {**base, "name": rs.NAMES["manager"]},
-            {**base, "terminal_title_stripped": "/loop-manager round supervisor"},
-        ]
         with mock.patch.dict(os.environ, env):
-            for manager in managers:
-                with self.subTest(manager):
-                    rs.Supervisor(CFG, (), FakeHerdr([manager])).preflight(allow_other=False)
-            other = {**base, "terminal_title_stripped": "refactor the parser"}
-            with self.assertRaises(SystemExit):
-                rs.Supervisor(CFG, (), FakeHerdr([other])).preflight(allow_other=False)
+            manager = {**base, "name": rs.NAMES["manager"]}
+            rs.Supervisor(CFG, (), FakeHerdr([manager])).preflight(allow_other=False)
+            others = [
+                {**base, "terminal_title_stripped": "refactor the parser"},
+                {**base, "terminal_title_stripped": "/loop-manager round supervisor"},  # title only
+            ]
+            for other in others:
+                with self.subTest(other), self.assertRaises(SystemExit):
+                    rs.Supervisor(CFG, (), FakeHerdr([other])).preflight(allow_other=False)
 
     def test_configured_manager_names_are_exempt(self):
         config = {"supervisor": {"manager_names": ["watcher"]}}
