@@ -477,6 +477,24 @@ def _holds_raw(path: str, seams: Seams) -> str | None:
     return None
 
 
+def _size(target: Path) -> str:
+    """Human-readable size of a held file or directory (symlinks not followed)."""
+    try:
+        if target.is_file():
+            total = target.stat().st_size
+        else:
+            total = sum(
+                p.stat().st_size for p in target.rglob("*") if p.is_file() and not p.is_symlink()
+            )
+    except OSError:
+        return "size unknown"
+    for unit in ("B", "KB", "MB", "GB"):
+        if total < 1024 or unit == "GB":
+            return f"{total:.0f} {unit}" if unit == "B" else f"{total:.1f} {unit}"
+        total /= 1024
+    return "size unknown"
+
+
 def _clear_disposable(path: str, seams: Seams) -> tuple[int, str]:
     """Delete untracked disposable files, which make plain ``git worktree remove`` refuse."""
     rc, out = seams.run(["git", "-C", path, "status", "--porcelain"], 60)
@@ -571,7 +589,8 @@ def cleanup(
         else:
             holds[path] = record_hold(record) or _tree_hold(path, branch, seams, recorded)
         if not holds[path] and (held := _holds_raw(path, seams)):
-            holds[path] = f"raw-store {held}"
+            size = _size(Path(path) / held.rstrip("/"))
+            holds[path] = f"raw-store {held} ({size}; move it out of the tree, then rerun cleanup)"
 
     tabs_result = _herdr(seams, "tab", "list")
     panes_result = _herdr(seams, "pane", "list") if _ok(tabs_result) else None

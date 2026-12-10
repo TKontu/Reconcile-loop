@@ -341,7 +341,7 @@ class CleanupTests(LaneTestCase):
         blob.write_bytes(b"%PDF")
         for go in (False, True):
             with self.subTest(go=go):
-                self.assertIn(f"hold {path} (lane/a1): raw-store data/", self.cleanup(go=go))
+                self.assertIn(f"hold {path} (lane/a1): raw-store data/ (4 B; move it out of the tree, then rerun cleanup)", self.cleanup(go=go))
                 self.assertIn(path, self.world.trees)
         self.assertFalse(any(c[:3] == ["git", "worktree", "remove"] for c in self.world.calls))
         self.assertTrue(blob.is_file())
@@ -353,7 +353,8 @@ class CleanupTests(LaneTestCase):
         (self.lane_dir / ".venv" / "lib" / "x.py").write_text("x")
         (self.lane_dir / "out").mkdir()
         (self.lane_dir / "out" / "run.sqlite").write_bytes(b"db")
-        self.assertIn(f"hold {path} (lane/a1): raw-store out/", self.cleanup())
+        report = self.cleanup()
+        self.assertIn(f"hold {path} (lane/a1): raw-store out/ (2 B; move it out of the tree, then rerun cleanup)", report)
         self.assertIn(path, self.world.trees)
         self.assertTrue((self.lane_dir / "out" / "run.sqlite").is_file())
 

@@ -10,6 +10,8 @@ Merge serially using the project's approved Git/PR method. With `scripts/merge_g
 `python3 scripts/merge_guard.py PR --head FULL_REVIEWED_HEAD`: it refuses a failed or unfinished CI check (see `allow_pending`) and,
 under `[merge_guard] require_result`, a head without a passing local-gate result. A records-only
 reconcile PR passes on `python3 scripts/round.py reconcile-result ROUND --head SHA --result FILE`.
+That stored result is local evidence written by the coordinator, not a CI run: it proves only that
+the named checks passed on this machine at that head.
 Verify each actual merge and refresh the
 local default branch between merges. Reassess remaining work if shared assumptions changed. Then:
 

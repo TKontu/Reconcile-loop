@@ -91,8 +91,10 @@ python3 $L cleanup           # dry run; --go acts
   sibling `<repo>-...` path or a recorded lane cwd) whose newest PR is merged or closed and none is
   open. It holds and reports anything carried, dirty, unpushed, busy, without a PR or still live,
   and a tree holding non-empty ignored data (`raw-store`), which `git worktree remove` would
-  delete. Untracked launchers, caches and main-checkout copies (`.env`, `HANDOFF.md`) are cleared
-  first and never count as dirty. A `recorded` lane is released even when HANDOFF.md still carries
+  delete; the hold names the path and its size, so it can be moved out before the next sweep.
+  Untracked launchers, caches and main-checkout copies (`.env`, `HANDOFF.md`) are deleted
+  first and never count as dirty, so a lane's `.env` must stay a copy: keep lane-specific settings
+  in the lane's launcher or record, never only in that file. A `recorded` lane is released even when HANDOFF.md still carries
   it, and its detached or PR-less tree once nothing in it is uncommitted or unpushed.
 - The supervisor checks lane records every fingerprint interval. A lane HANDOFF.md carries that
   reads `dead` gets one dashboard `issue` per episode; it is not relaunched by the supervisor.
@@ -205,7 +207,8 @@ with `note` (at most 140 characters). A restarted supervisor adopts the open rou
 starting another. `run` refuses if another Claude session is working in the checkout
 (`--allow-other` overrides), if `HALT` exists, or if another supervisor holds the lock. The
 operator's loop-manager session does not count: name its Herdr agent `loop-manager-<repo>` (or
-list its name in `[supervisor] manager_names`); a terminal title naming `loop-manager` also works.
+list its name in `[supervisor] manager_names`). A terminal title is not matched, so a planner that
+once ran the loop-manager command still counts.
 
 To watch the loop from a separate session, use the [loop-manager](commands/loop-manager.md) helper.
 
