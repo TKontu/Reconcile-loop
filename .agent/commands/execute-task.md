@@ -18,8 +18,14 @@ residual. Gitignored data and configuration are absent from a fresh checkout: a 
 for lack of them is reported as skipped, never as passed. Run the assigned verification in its safe environment; record
 skips/failures honestly. Update only records explicitly assigned to you.
 
+Wait on a background run by its process ID: keep `$!`, then `wait PID` in the same shell, or
+`while kill -0 PID 2>/dev/null; do sleep N; done`. Never wait with `pgrep -f` or `pkill -f` on a
+pattern: the waiting shell's own command line contains the pattern, so the wait never ends. When the
+run ends, read its exit status and log before assuming its output exists.
+
 Review the diff for defects, secrets and private material. Commit/push/open a PR when the assignment
-or user authorizes publication. Return [result metadata](../../templates/result.json), including the
+or user authorizes publication. Open the PR ready for review, not as a draft, unless the assignment
+asks for a draft: undrafting is a separate step the merge path may not be permitted to take. Return [result metadata](../../templates/result.json), including the
 actual head, packet digest, PR and command evidence. Required acceptance evidence stays in the PR or
 tracked reports as well as the local result. The coordinator imports it with:
 
