@@ -17,8 +17,13 @@ growing cannot wait forever. Exhausted nudges recycle the session. Repeated recy
 default branch or a planner's halt start a diagnosing round; only the same cause left unresolved
 twice in a row, or an operator stop, halts.
 
+A round may end waiting on an event (``complete --wake-on PATH``): the next round starts when the
+path exists, a ruling arrives, an owed item closes or the time limit passes, and such a chosen wait
+never counts as a round without progress. Rulings (``note --kind ruling``) reach the planner at its
+next ``note``. Every handoff ends with one ``## Main path`` line, tracked across rounds.
+
     up [--for 8h] | watch | run [--dry-run] | status | stop-after-round | stop-in 8h | stop
-    clear-halt | complete --outcome ... | note --kind ... --text ...
+    clear-halt | complete --outcome ... [--wake-on PATH] | note --kind ... --text ...
 """
 
 from __future__ import annotations
@@ -122,26 +127,45 @@ decisions in HANDOFF.md.
   python3 {lanes} start <lane> --cwd <lane worktree> (--cmd <script> | --agent <kind>), which
   names the agent and tab {lane_prefix}<lane> in this workspace, refuses duplicates and records
   pid, log and exit code; never create a Herdr workspace. Never wait for a lane to finish: carry
-  it in HANDOFF.md and end the round. Never halt, relaunch or take over a carried lane; each continues
-  across rounds until it completes. A dead lane is resumed with the command status prints.
+  it in HANDOFF.md and end the round. Never relaunch, duplicate or take over a carried lane; each
+  continues across rounds until it completes. A dead lane is resumed with the command status prints.
+  Stop a carried lane, and record its resume step, only when a ruling names it or gives another
+  item its resource, or when it holds a resource the main path needs, is off the main path and can
+  be resumed.
 - After /merge-round and again before /handoff run python3 {lanes} cleanup --go. It closes
   finished lanes' tabs and removes their worktrees by rule; carry every lane it holds, with its
   reason, in HANDOFF.md. Never close lane tabs or remove lane worktrees by hand.
-- HANDOFF.md must name every carried lane: its tab, owner, what it is doing, how to check it, and
-  that it carries over and must not be halted or duplicated.
+- HANDOFF.md must name every carried lane: its tab, owner, what it is doing, how to check it, what
+  resource it holds, whether it can be resumed, and that it carries over.
+- HANDOFF.md ends with one line under "## Main path", on a halt too: the first unfinished step of
+  the project's current direction, as
+    <item>: running | blocked on <one cause> | owner: planner|manager|operator | since round N
+  The owner is the operator only for what the manager may not decide (outward-facing,
+  irreversible or spending steps, answers only the operator has).
 - While waiting on CI or subagents, keep a background wake-up armed so the session resumes.
-- A blocked critical path is not a halt: plan other lanes.
+- A blocked main path is not a halt. Choose lanes in this order and stop there: 1. remove the
+  blocker (diagnose, fix, preempt a resource, decide as recommended); 2. prepare the next
+  main-path steps offline; 3. other ready backlog items. Do not invent work to fill a round: if
+  nothing qualifies, run no lanes and wait (complete --wake-on, below).
 - Report news for the operator's dashboard, plain language, one line, only what they would want to
   know: python3 {script} note --kind KIND --text "..." --ref "<record>"
   KIND: result (a significant outcome), issue (a significant obstacle), decision (a significant one
-  you made), open (a decision owed by the operator; --ref is required, and note --close REF when
-  it is settled). A problem states its cause. Expect a handful per round, not a diary. At each
-  phase change also run: note --kind stage --text "<phase>".
+  you made), open (a decision owed by the operator; --ref and --default "<what you do if
+  unanswered>" are required; carry on with the default at once unless the step is irreversible,
+  and note --close REF when it is settled). A problem states its cause. Expect a handful per
+  round, not a diary. At each phase change also run: note --kind stage --text "<phase>".
+- note prints any RULING from the operator or their loop manager that you have not seen yet. A
+  ruling that stops, starts or re-orders work is carried out in this round; the decision record
+  at reconcile is its record, not its gate. Never open a question on a ref that has a ruling.
 - Your very last action, after every subagent has finished and handoff has validated:
     python3 {script} complete --outcome continue
-  If only an external event can unblock every lane, use --outcome wait --cause <code> --reason
-  "<why>" [--until <ISO time it clears>]. Only for a reached goal, an operator instruction or an
-  obstacle no lane can work around, use --outcome halt --cause <code> --reason "<why>"; the
+  When the round waits on the main path (a running lane, or nothing qualifies), add
+  --wake-on <path, e.g. the main-path lane's runner.rc> [--wake-after 90m]: the next round starts
+  when that path exists, a ruling arrives, an owed item is closed, or the time runs out. Such a
+  round is a wait, not a lack of progress. If only an external event can unblock every lane, use
+  --outcome wait --cause <code> --reason "<why>" [--until <ISO time it clears>] (add --wake-on
+  to end the wait early when a path appears). Only for a reached goal, an operator instruction or
+  an obstacle no lane can work around, use --outcome halt --cause <code> --reason "<why>"; the
   supervisor then runs a diagnosing round first. Then end your turn; a new session takes the next
   round.
 """
@@ -257,6 +281,7 @@ class Action:
     reason: str = ""
     cause: str = ""
     until: float | None = None
+    wake: dict[str, Any] | None = None  # a wait that also ends on this --wake-on (wait_of)
 
 
 def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
@@ -310,11 +335,15 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
     return Action("nudge_silent" if silent else "nudge_progress")
 
 
-def after_round(cfg: Config, t: Tracker, *, recycled: bool, main_sha: str) -> Action | None:
+def after_round(
+    cfg: Config, t: Tracker, *, recycled: bool, main_sha: str, waited: bool = False
+) -> Action | None:
     """Circuit breaker between rounds: a frozen default branch or repeated recycles call for a
-    diagnosing round, never a blind retry. An advance of the default branch resets every counter."""
+    diagnosing round, never a blind retry. An advance of the default branch resets every counter.
+    A round that ended waiting on the main path (``complete --wake-on``) is not counted as a round
+    without an advance: it chose to wait rather than fill the round."""
     advanced = bool(main_sha) and main_sha != t.main_at_start
-    t.no_advance = 0 if advanced else t.no_advance + 1
+    t.no_advance = 0 if advanced else t.no_advance + (0 if waited else 1)
     t.recycles = t.recycles + 1 if recycled else 0
     if advanced:
         t.last_cause, t.repeats = "", 0
@@ -369,12 +398,19 @@ def between_rounds(
 
 Run = Callable[[Sequence[str], float], tuple[int, str]]
 NOTE_MAX = 140
-FEED_KINDS = ("result", "issue", "decision", "open", "round", "watchdog", "halt")
+FEED_KINDS = ("result", "issue", "decision", "open", "ruling", "round", "watchdog", "halt")
+NOTE_KINDS = ("result", "issue", "decision", "open", "ruling", "stage")
+WAKE_AFTER_DEFAULT = "90m"
+MAIN_PATH_RE = re.compile(
+    r"(?P<item>[^\n|]+?):\s*(?:running|blocked on (?P<blocker>[^|\n]+?))\s*\|\s*"
+    r"owner:\s*(?P<owner>planner|manager|operator)\s*\|\s*since round\s+(?P<since>\d+)"
+)
 ICONS = {
     "result": ("✔", "32"),
     "issue": ("⚠", "31"),
     "decision": ("◆", "36"),
     "open": ("?", "35"),
+    "ruling": ("§", "34"),
     "round": ("↻", "2"),
     "watchdog": ("⏱", "33"),
     "halt": ("■", "31"),
@@ -515,6 +551,7 @@ class Supervisor:
         self.fp: str | None = None
         self.fp_at = 0.0
         self.lanes_at = 0.0
+        self.wait: dict[str, Any] | None = None  # set between a --wake-on round and the next
 
     def preflight(self, *, allow_other: bool) -> None:
         if os.environ.get("HERDR_ENV") != "1":
@@ -668,6 +705,7 @@ class Supervisor:
         mins = max(0, int((until - time.time()) // 60))
         log(f"wait {mins} min for {route.cause}: {route.reason}")
         news("watchdog", f"Waiting {mins} min for {route.cause}, then diagnosing again"[:NOTE_MAX])
+        wake = route.wake
         while time.time() < until:
             if (STATE / "STOP").exists():
                 self.halt("operator stop")
@@ -675,12 +713,50 @@ class Supervisor:
             if stop_requested():
                 self.halt("operator stop after round")
                 return False
+            if wake and (why := wake_reason(wake, time.time(), timed=False)):
+                log(f"wait ended early: {why}")
+                return True
             time.sleep(min(self.cfg.poll_s, max(0.0, until - time.time())))
+        return True
+
+    def step_wait(self, now: float) -> bool:
+        """Between a ``--wake-on`` round and the next: start it on the path, a ruling, a close or
+        time; obey the stop controls meanwhile. False ends the supervisor."""
+        assert self.wait is not None
+        if (STATE / "STOP").exists():
+            self.halt("operator stop")
+            return False
+        if stop_requested():
+            self.halt("operator stop after round")
+            return False
+        why = wake_reason(self.wait, now)
+        if not why:
+            return True
+        log(f"round {self.t.round}: wake: {why}")
+        self.wait = None
+        self.begin_round(self.t.round + 1)
+        return True
+
+    def resume_wait(self, now: float) -> bool:
+        """A restart during a ``--wake-on`` wait keeps waiting instead of starting a round."""
+        cur = _load(STATE / "current.json") or {}
+        sentinel = read_sentinel(cur["round"]) if "round" in cur else None
+        if not sentinel or not sentinel.get("wake_on") or sentinel.get("outcome") != "continue":
+            return False
+        wait = wait_of(sentinel, now)
+        if now >= wait["until"]:
+            return False
+        self.t = Tracker(round=cur["round"], started=cur.get("started", now), last_progress=now,
+                         main_at_start=cur.get("main_at_start", ""))  # fmt: skip
+        self.wait = wait
+        log(f"resumed the wait after round {cur['round']} on {wait['path']}")
         return True
 
     def step(self) -> bool:
         """One poll; False ends the supervisor."""
         now = time.time()
+        if self.wait is not None:
+            return self.step_wait(now)
         self.refresh_progress(now)
         self.check_dead_lanes(now)
         action = decide(self.cfg, self.t, self.observe(now))
@@ -708,10 +784,17 @@ class Supervisor:
         elif action.kind in ("next", "recycle", "halt_requested", "wait_requested"):
             if action.kind == "recycle":
                 news("watchdog", f"Replaced the planner session: {action.reason}")
+            sentinel = read_sentinel(self.t.round) if action.kind != "recycle" else None
+            wake = wait_of(sentinel, now) if sentinel and sentinel.get("wake_on") else None
             self.end_session()
             sha = main_sha(self.herdr.run)
-            breaker = after_round(self.cfg, self.t, recycled=action.kind == "recycle", main_sha=sha)
+            breaker = after_round(
+                self.cfg, self.t, recycled=action.kind == "recycle", main_sha=sha,
+                waited=wake is not None and action.kind == "next",
+            )  # fmt: skip
             route = between_rounds(self.cfg, self.t, action, breaker)
+            if route.kind == "wait" and wake:
+                route = dataclasses.replace(route, wake=wake)
             if route.kind == "halt":
                 self.halt(route.reason)
                 return False
@@ -722,6 +805,10 @@ class Supervisor:
                 news("watchdog", f"Next round diagnoses and reconciles: {route.reason}"[:NOTE_MAX])
             if route.kind == "wait" and not self.wait_until(route):
                 return False
+            if route.kind == "next" and wake:
+                self.wait = wake
+                log(f"round {self.t.round}: waiting on {wake['path']}, a ruling, or the deadline")
+                return True
             time.sleep(self.cfg.gap_s)
             self.begin_round(self.t.round + 1)
         return True
@@ -734,7 +821,7 @@ class Supervisor:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 sys.exit("refusing: another supervisor holds the lock")
-            if not self.adopt():
+            if not self.adopt() and not self.resume_wait(time.time()):
                 self.begin_round(self.t.round + 1)
             while True:
                 try:
@@ -764,9 +851,10 @@ def set_deadline(duration: str) -> None:
     _dump(STATE / "deadline.json", {"at": time.time() + parse_duration(duration)})
 
 
-def news(kind: str, text: str, ref: str = "") -> None:
+def news(kind: str, text: str, ref: str = "", **extra: str) -> None:
     cur = _load(STATE / "current.json") or {}
     entry = {"at": time.time(), "round": cur.get("round"), "kind": kind, "text": text, "ref": ref}
+    entry.update(extra)
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / "news.jsonl").open("a") as fh:
         fh.write(json.dumps(entry) + "\n")
@@ -784,10 +872,47 @@ def read_news() -> list[dict[str, Any]]:
     return out
 
 
-def note(kind: str | None, text: str, ref: str, close: str) -> int:
-    """The orchestrator's channel to the dashboard; refuses anything that is not a TL;DR."""
+def _at(entry: dict[str, Any]) -> float | None:
+    try:
+        return float(entry["at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _newer(entry: dict[str, Any], than: float) -> bool:
+    at = _at(entry)
+    return at is not None and at > than
+
+
+def ruling_ack() -> float:
+    """Time of the newest ruling the planner has been shown."""
+    try:
+        return float((_load(STATE / "ruling_ack.json") or {}).get("at") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def print_new_rulings() -> None:
+    """Print each ``ruling`` newer than the planner's last acknowledgement, once."""
+    fresh = [e for e in read_news() if e.get("kind") == "ruling" and _newer(e, ruling_ack())]
+    for entry in fresh:
+        print(f"RULING [{entry.get('ref', '')}]: {entry.get('text', '')}")
+    if fresh:
+        print("Carry out a ruling that stops, starts or re-orders work in this round.")
+        _dump(STATE / "ruling_ack.json", {"at": max(_at(e) or 0.0 for e in fresh)})
+
+
+def note(kind: str | None, text: str, ref: str, close: str, default: str = "") -> int:
+    """The dashboard channel; refuses anything that is not a TL;DR.
+
+    ``ruling`` is the operator's or loop manager's kind: it reaches the planner through the next
+    ``note`` call of any other kind, which prints every ruling the planner has not seen, and it
+    wakes a round waiting with ``--wake-on``. An ``open`` needs the default the loop acts on if
+    nobody answers, and is refused on a ref that already has a ruling.
+    """
     if close:
         news("closed", "", close)
+        print_new_rulings()
         return 0
     if not kind or not text:
         print("note needs --kind and --text, or --close", file=sys.stderr)
@@ -795,11 +920,94 @@ def note(kind: str | None, text: str, ref: str, close: str) -> int:
     if len(text) > NOTE_MAX:
         print(f"{len(text)} characters; shorten to {NOTE_MAX}, link the rest", file=sys.stderr)
         return 2
-    if kind == "open" and not ref:
-        print("--kind open needs --ref, so it can be closed later", file=sys.stderr)
+    if kind in ("open", "ruling") and not ref:
+        print(f"--kind {kind} needs --ref, so it can be matched later", file=sys.stderr)
         return 2
-    news(kind, text, ref)
+    extra = {}
+    if kind == "open":
+        if not default:
+            print(
+                '--kind open needs --default "<what the loop does if unanswered>"; carry on with '
+                "it unless the step is irreversible",
+                file=sys.stderr,
+            )
+            return 2
+        if any(e.get("kind") == "ruling" and e.get("ref") == ref for e in read_news()):
+            print(f"{ref} already has a ruling; act on it instead of asking", file=sys.stderr)
+            return 2
+        extra["default"] = default
+    news(kind, text, ref, **extra)
+    if kind != "ruling":
+        print_new_rulings()
     return 0
+
+
+def main_path(handoff: str) -> dict[str, Any] | None:
+    """The one line under HANDOFF.md's "## Main path" heading, parsed; None if absent or malformed."""
+    section = re.search(r"^## Main path[ \t]*\n(.*?)(?=^## |\Z)", handoff, re.MULTILINE | re.DOTALL)
+    if not section:
+        return None
+    body = re.sub(r"<!--.*?-->", "", section[1], flags=re.DOTALL)
+    lines = [ln.strip().lstrip("-* ").strip() for ln in body.splitlines() if ln.strip()]
+    match = MAIN_PATH_RE.fullmatch(lines[0]) if len(lines) == 1 else None
+    if not match:
+        return None
+    return {
+        "item": match["item"].strip(),
+        "blocker": (match["blocker"] or "").strip(),
+        "owner": match["owner"],
+        "since": int(match["since"]),
+    }
+
+
+def track_main_path(round_no: int, path: dict[str, Any], herdr: Herdr) -> None:
+    """Keep main_path.json; notify the operator once when the same blocker stands two rounds."""
+    prev = _load(STATE / "main_path.json") or {}
+    blocker = path["blocker"]
+    same = bool(blocker) and prev.get("item") == path["item"] and prev.get("blocker") == blocker
+    if same and prev.get("round") == round_no:  # a repeated complete of the same round
+        return
+    prior = prev.get("streak") if isinstance(prev.get("streak"), int) else 0
+    streak = prior + 1 if same else (1 if blocker else 0)
+    notified = bool(prev.get("notified")) if same else False
+    if streak >= 2 and not notified:
+        herdr.notify(
+            f"Round loop {NAMES['slug']}: main path blocked 2 rounds",
+            f"{path['item']}: blocked on {blocker}; owner {path['owner']}"[:200],
+        )
+        notified = True
+    record = {"item": path["item"], "blocker": blocker, "owner": path["owner"]}
+    _dump(STATE / "main_path.json", {**record, "streak": streak, "round": round_no, "notified": notified})
+
+
+def wait_of(sentinel: dict[str, Any], now: float) -> dict[str, Any]:
+    """A ``--wake-on`` wait from a round's sentinel: the path, its time limit and its start."""
+    try:
+        until = float(sentinel.get("wake_until") or now)
+    except (TypeError, ValueError):
+        until = now
+    since = _at(sentinel)
+    return {"path": str(sentinel["wake_on"]), "until": until, "since": now if since is None else since}
+
+
+def wake_reason(wait: dict[str, Any], now: float, *, timed: bool = True) -> str:
+    """Why a waiting loop starts its next round now, or "" to keep waiting.
+
+    The wake path appeared, a ruling the planner has not seen arrived, an owed item was closed
+    after the wait began, or (``timed``) the wait's time limit passed.
+    """
+    path = Path(wait["path"])
+    path = path if path.is_absolute() else ROOT / path
+    if timed and now >= wait["until"]:
+        return "the wait timed out"
+    if path.exists():
+        return f"{path} exists"
+    events = read_news()
+    if any(e.get("kind") == "ruling" and _newer(e, ruling_ack()) for e in events):
+        return "an unseen ruling"
+    if any(e.get("kind") == "closed" and _newer(e, wait["since"]) for e in events):
+        return "an owed item was closed"
+    return ""
 
 
 def _age(seconds: float) -> str:
@@ -1003,9 +1211,32 @@ def up(run_args: Sequence[str], herdr: Herdr | None = None) -> int:
 
 
 def complete(
-    outcome: str, reason: str, run: Run = _run, *, cause: str = "", until: str = ""
+    outcome: str,
+    reason: str,
+    run: Run = _run,
+    *,
+    cause: str = "",
+    until: str = "",
+    wake_on: str = "",
+    wake_after: str = "",
 ) -> int:
-    """Called by the orchestrator as its last action; refuses an unfinished handoff."""
+    """Called by the orchestrator as its last action; refuses an unfinished handoff.
+
+    ``wake_on``: the loop waits before the next round until that path exists, a ruling arrives,
+    an owed item is closed or ``wake_after`` (default 90m) passes. With ``continue`` the waited
+    round is not counted as a round without progress; with ``wait`` it ends the wait early.
+    """
+    if wake_after and not wake_on:
+        print("--wake-after needs --wake-on", file=sys.stderr)
+        return 2
+    if wake_on and outcome == "halt":
+        print("--wake-on applies to --outcome continue or wait", file=sys.stderr)
+        return 2
+    try:
+        wait_s = parse_duration(wake_after or WAKE_AFTER_DEFAULT)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     cur = _load(STATE / "current.json")
     if cur is None:
         print("no supervised round is open", file=sys.stderr)
@@ -1026,7 +1257,18 @@ def complete(
     if outcome == "wait" and not (cause and reason):
         print("--outcome wait needs --cause and --reason", file=sys.stderr)
         return 2
+    path = main_path(handoff.read_text())
+    if path is None:
+        print(
+            'HANDOFF.md needs one line under "## Main path": <item>: running | blocked on '
+            "<cause> | owner: planner|manager|operator | since round N",
+            file=sys.stderr,
+        )
+        return 1
     payload = {"round": cur["round"], "outcome": outcome, "reason": reason, "at": time.time()}
+    if wake_on:
+        payload["wake_on"] = wake_on
+        payload["wake_until"] = payload["at"] + wait_s
     if cause:
         payload["cause"] = cause
     if until:
@@ -1039,7 +1281,14 @@ def complete(
             stamp = stamp.replace(tzinfo=datetime.timezone.utc)
         payload["until"] = stamp.timestamp()
     _dump(STATE / "complete.json", payload)
-    news("round", f"Round {cur['round']} complete" + (f": {outcome}, {reason}" if reason else ""))
+    track_main_path(cur["round"], path, Herdr(run))
+    state = f"blocked on {path['blocker']}" if path["blocker"] else "running"
+    news(
+        "round",
+        f"Round {cur['round']} complete"
+        + (f": {outcome}, {reason}" if reason else "")
+        + f"; main path {path['item']}: {state} (owner {path['owner']})",
+    )
     print(f"round {cur['round']} recorded complete ({outcome}); end your turn")
     return 0
 
@@ -1096,19 +1345,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     up_p.add_argument("--allow-other", action="store_true")
     up_p.add_argument("--set", action="append", default=[], metavar="KEY=SECONDS")
     note_p = sub.add_parser("note")
-    note_p.add_argument("--kind", choices=(*FEED_KINDS[:4], "stage"))
+    note_p.add_argument("--kind", choices=NOTE_KINDS)
     note_p.add_argument("--text", default="")
     note_p.add_argument("--ref", default="")
     note_p.add_argument("--close", default="")
+    note_p.add_argument("--default", default="", help="open: what the loop does if unanswered")
     done_p = sub.add_parser("complete")
     done_p.add_argument("--outcome", choices=("continue", "wait", "halt"), required=True)
     done_p.add_argument("--reason", default="")
     done_p.add_argument("--cause", default="", help="short cause code, e.g. executor-limit")
     done_p.add_argument("--until", default="", help="wait: ISO time the cause clears")
+    done_p.add_argument("--wake-on", default="", help="wait for this path, a ruling or a close")
+    done_p.add_argument("--wake-after", default="", help="--wake-on time limit (default 90m)")
     args = parser.parse_args(argv)
 
     if args.cmd == "note":
-        return note(args.kind, args.text, args.ref, args.close)
+        return note(args.kind, args.text, args.ref, args.close, args.default)
     if args.cmd == "watch":
         return watch()
     if args.cmd == "stop-in":
@@ -1129,7 +1381,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         Supervisor(cfg, args.claude_arg, prompt=prompt).run(allow_other=args.allow_other)
         return 0
     if args.cmd == "complete":
-        return complete(args.outcome, args.reason, cause=args.cause, until=args.until)
+        return complete(
+            args.outcome, args.reason, cause=args.cause, until=args.until,
+            wake_on=args.wake_on, wake_after=args.wake_after,
+        )  # fmt: skip
     if args.cmd == "status":
         return status()
     STATE.mkdir(parents=True, exist_ok=True)

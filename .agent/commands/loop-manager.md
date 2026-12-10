@@ -53,7 +53,9 @@ last news lines, the open PRs and the supervisor's `run` process. Restart the lo
 when any of these holds:
 
 - a HALT is set, or no supervisor `run` process is alive;
-- no news and no PR movement for about 45 min, or repeated refusals of the same approval;
+- no news and no PR movement for about 45 min, or repeated refusals of the same approval. A loop
+  that `supervisor.log` shows "waiting on <path>" is not stuck: leave it while the path's run is
+  alive (its process lives and its log or job queue moves), however long that takes;
 - the supervisor waits on lanes that have finished: a result file or PR is present, the lane's
   driver has exited or written its done status, or its tab is back at the shell;
 - the round waits on the operator for an item the project's merge or decision policy gives the
@@ -90,12 +92,16 @@ Report each check in at most four lines; one line, "no change", when nothing cha
 1. Record the ruling where a fresh planner will read it: the project's decision record (the
    `decisions` path in `.agent/config.toml`) through a small PR, or the next HANDOFF.md. Agent
    memory counts only for planners that load it.
-2. If this repo's planner is live (its name is `round-planner-<repo>`; `round_supervisor.py status`
+2. Post it to the loop: `python3 $S note --kind ruling --ref <record or item> --text "..."`. The
+   planner sees it at its next `note` call, and it wakes a loop waiting on `--wake-on`.
+   Also, if this repo's planner is live (its name is `round-planner-<repo>`; `round_supervisor.py status`
    prints it), send it with `herdr agent prompt <that name> "..."`, without
    `--wait`: name the record, say not to interrupt the round, and to reconcile it. Sending confirms
    delivery only. Between rounds no planner is live and the send fails; the record from step 1
-   is then the only delivery, so make sure the next planner will read it.
+   is then the only delivery besides the posted ruling, so make sure the next planner will read it.
 3. Until the ruling is on the default branch, report it as queued, not recorded.
+4. When a waiting loop's cause clears outside its view (an operator restarted a service), write
+   the wake path the round named, or post a ruling, rather than restarting the loop.
 
 If the operator says not to record something, write nothing anywhere.
 
