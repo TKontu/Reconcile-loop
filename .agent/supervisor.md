@@ -15,10 +15,46 @@ Herdr pane (`HERDR_ENV=1`) in the project root.
 1. The supervisor opens tab `round-planner-<repo>`, starts `claude --session-id <new uuid>` as Herdr
    agent `round-planner-<repo>`, and submits the round prompt: takeoff, then one full round.
 2. The orchestrator's last action is `round_supervisor.py complete --outcome continue`. It refuses
-   unless `HANDOFF.md` was written this round and passes `python3 scripts/round.py check-handoff`.
+   unless `HANDOFF.md` was written this round, passes `python3 scripts/round.py check-handoff` and
+   ends with one `## Main path` line (below).
    Herdr's `idle` is never taken as completion, because an orchestrator waiting on CI is idle too.
 3. The supervisor sends `/exit`, closes only the tab it created, waits `gap_s`, and starts the next
    round. A new process replaces `/clear`, so the fresh context holds by construction.
+   A round that ended with `--wake-on PATH` is followed by a wait instead (below).
+
+## The main path
+
+`HANDOFF.md` names the project's critical path in one line under `## Main path`:
+
+    <item>: running | blocked on <one cause> | owner: planner|manager|operator | since round N
+
+`complete` refuses a handoff without it, puts it in the round's news line and keeps it in
+`main_path.json`; the same blocker standing two rounds raises one desktop notification. When the
+main path is blocked a round picks lanes in a fixed order and stops there: remove the blocker
+(diagnose, fix, preempt a resource, decide as recommended), prepare the next main-path steps
+offline, then other ready backlog items. It never invents work to fill a round: with nothing that
+qualifies it runs no lanes and waits.
+
+## Waiting on an event (`--wake-on`)
+
+A round whose main path is running in a lane, or that has nothing qualifying to do, ends with
+`complete --outcome continue --wake-on PATH [--wake-after 90m]`. The supervisor then starts the
+next round when the first of these happens: `PATH` exists (for example the lane's `runner.rc`, or a
+flag a small watcher writes once a service is back), a ruling the planner has not seen arrives, an
+owed item is closed, or the time limit passes. Such a round is a chosen wait, so it is not counted
+toward the "default branch unchanged" breaker. The stop controls are obeyed during the wait, and a
+supervisor restarted during it resumes the wait instead of starting a round. `--wake-on` also works
+with `--outcome wait`, where it ends the cause wait early.
+
+## Rulings
+
+A ruling is the operator's (or their loop manager's) decision for the loop:
+`python3 $S note --kind ruling --ref REF --text "..."`. The planner's next `note` call of any other
+kind prints every ruling it has not seen, once; the round carries out a ruling that stops, starts
+or re-orders work in the same round and records it at reconcile. A ruling wakes a waiting loop. An
+`open` item needs `--default "<what the loop does if unanswered>"`, the loop carries on with that
+default unless the step is irreversible, and an `open` on a ref that already has a ruling is
+refused.
 
 ## Live work
 
@@ -76,6 +112,7 @@ python3 $L cleanup           # dry run; --go acts
 | 2 consecutive recycles, or the default branch unchanged over 3 rounds | | Diagnosing round (below) |
 | A planner's `complete --outcome halt` | | Diagnosing round (below) |
 | A planner's `complete --outcome wait --cause C [--until T]` | up to 12 h | Wait until T, then diagnose again |
+| A planner's `complete --outcome continue --wake-on P` | 90 min (`--wake-after`) | Next round when P exists, a ruling arrives, an owed item closes, or time is up; not counted as no-advance |
 | The same cause unresolved twice in a row (a planner's halt or wait cause, or the breaker's own `no-advance`/`recycled` when a diagnosing round left the default branch unmoved) | | HALT and notify, naming the cause |
 | Operator `stop` or `stop-after-round` | | HALT |
 

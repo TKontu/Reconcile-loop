@@ -1,6 +1,7 @@
 """The optional round supervisor: completion, carry-safe recycling and the no-endless-wait bound."""
 
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -18,6 +19,7 @@ sys.modules["round_supervisor"] = rs  # dataclasses resolve annotations through 
 _spec.loader.exec_module(rs)
 
 CFG = rs.Config()
+HANDOFF_OK = "x\n## Main path\nShip v2: running | owner: planner | since round 3\n"
 T0 = 1_000_000.0
 
 
@@ -261,7 +263,7 @@ class StateTests(unittest.TestCase):
 
     def test_complete_records_a_wait_with_its_cause_and_time(self):
         self.open_round(1.0)
-        (self.tmp / "HANDOFF.md").write_text("x")
+        (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
         ok = lambda _c, _t: (0, "")  # noqa: E731
         self.assertEqual(rs.complete("wait", "limit", ok), 2)  # a wait needs a cause
         self.assertEqual(
@@ -305,8 +307,8 @@ class StateTests(unittest.TestCase):
         self.assertEqual(rs.read_news(), [])
 
     def test_owed_items_stay_listed_until_closed(self):
-        self.assertEqual(rs.note("open", "Rule on TASK-1", "TASK-1", ""), 0)
-        self.assertEqual(rs.note("open", "Rule on TASK-2", "TASK-2", ""), 0)
+        self.assertEqual(rs.note("open", "Rule on TASK-1", "TASK-1", "", "keep A"), 0)
+        self.assertEqual(rs.note("open", "Rule on TASK-2", "TASK-2", "", "keep B"), 0)
         self.assertEqual(rs.note(None, "", "", "TASK-1"), 0)
         self.assertEqual([i["ref"] for i in rs.open_items(rs.read_news())], ["TASK-2"])
 
@@ -386,13 +388,13 @@ class StateTests(unittest.TestCase):
 
     def test_complete_requires_a_handoff_from_this_round(self):
         self.open_round(2_000_000_000.0)  # after any file written now
-        (self.tmp / "HANDOFF.md").write_text("x")
+        (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
         self.assertEqual(rs.complete("continue", "", lambda _c, _t: (0, "")), 1)
         self.assertFalse((self.tmp / "complete.json").exists())
 
     def test_complete_refuses_a_halt_without_a_cause_and_a_bad_until(self):
         self.open_round(1.0)
-        (self.tmp / "HANDOFF.md").write_text("x")
+        (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
         ok = lambda _c, _t: (0, "")  # noqa: E731
         self.assertEqual(rs.complete("halt", "why", ok), 2)
         self.assertEqual(rs.complete("wait", "why", ok, cause="c", until="not-a-time"), 2)
@@ -400,7 +402,7 @@ class StateTests(unittest.TestCase):
 
     def test_complete_validates_with_round_py_and_records_the_round(self):
         self.open_round(1.0)
-        (self.tmp / "HANDOFF.md").write_text("x")
+        (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
         calls = []
         self.assertEqual(rs.complete("continue", "", lambda _c, _t: (1, "bad")), 1)
         ok = lambda cmd, _t: calls.append(list(cmd)) or (0, "")  # noqa: E731
@@ -415,6 +417,110 @@ class StateTests(unittest.TestCase):
         self.open_round(1.0)
         (self.tmp / "HANDOFF.md").write_text((ROOT / "templates/handoff.md").read_text())
         self.assertEqual(rs.complete("continue", ""), 1)
+
+
+    # --- wake-on waits, rulings and the main path ---
+
+    def test_main_path_line_is_parsed_and_malformed_ones_refused(self):
+        ok = rs.main_path("## Main path\n- Ship v2: blocked on CI runner down | owner: operator | since round 4\n")
+        self.assertEqual(
+            ok, {"item": "Ship v2", "blocker": "CI runner down", "owner": "operator", "since": 4}
+        )
+        self.assertEqual(rs.main_path(HANDOFF_OK)["blocker"], "")
+        self.assertIsNone(rs.main_path("x"))
+        self.assertIsNone(rs.main_path("## Main path\nShip v2: stuck | owner: planner | since round 3\n"))
+        two = "## Main path\nA: running | owner: planner | since round 1\nB: running | owner: planner | since round 1\n"
+        self.assertIsNone(rs.main_path(two))
+
+    def test_complete_requires_the_main_path_line_and_records_a_wake(self):
+        self.open_round(1.0)
+        ok = lambda _c, _t: (0, "")  # noqa: E731
+        (self.tmp / "HANDOFF.md").write_text("x")
+        self.assertEqual(rs.complete("continue", "", ok), 1)
+        (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
+        self.assertEqual(rs.complete("continue", "", ok, wake_after="2h"), 2)  # needs --wake-on
+        self.assertEqual(rs.complete("halt", "r", ok, cause="c", wake_on="x.rc"), 2)
+        self.assertEqual(rs.complete("continue", "", ok, wake_on="lane/runner.rc", wake_after="2h"), 0)
+        sentinel = rs.read_sentinel(7)
+        self.assertEqual(sentinel["wake_on"], "lane/runner.rc")
+        self.assertAlmostEqual(sentinel["wake_until"] - sentinel["at"], 7200, delta=1)
+        self.assertIn("main path Ship v2: running", rs.read_news()[-1]["text"])
+
+    def test_a_blocker_standing_two_rounds_notifies_once(self):
+        sent = []
+
+        class Notes(FakeHerdr):
+            def notify(self, title, body):
+                sent.append(body)
+
+        blocked = {"item": "Ship v2", "blocker": "CI down", "owner": "operator", "since": 3}
+        for round_no in (3, 3, 4, 5):
+            rs.track_main_path(round_no, blocked, Notes([]))
+        self.assertEqual(len(sent), 1)
+        rs.track_main_path(6, dict(blocked, blocker=""), Notes([]))
+        self.assertEqual(json.loads((self.tmp / "main_path.json").read_text())["streak"], 0)
+
+    def test_rulings_reach_the_planner_once_and_block_questions_on_their_ref(self):
+        self.assertEqual(rs.note("ruling", "Stop lane A", "", ""), 2)  # needs a ref
+        self.assertEqual(rs.note("open", "Rule on X", "X", ""), 2)  # needs a default
+        self.assertEqual(rs.note("ruling", "Stop lane A; B has the GPU", "GPU-1", ""), 0)
+        self.assertEqual(rs.note("open", "Who gets the GPU?", "GPU-1", "", "A keeps it"), 2)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(rs.note("result", "lane A stopped", "A", ""), 0)
+        self.assertIn("RULING [GPU-1]: Stop lane A; B has the GPU", out.getvalue())
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(rs.note("stage", "review", "", ""), 0)
+        self.assertNotIn("RULING", out.getvalue())
+
+    def test_wake_reasons(self):
+        now = rs.time.time()
+        wait = {"path": str(self.tmp / "runner.rc"), "until": now + 3600, "since": now}
+        self.assertEqual(rs.wake_reason(wait, now), "")
+        self.assertEqual(rs.wake_reason(dict(wait, until=now - 1), now), "the wait timed out")
+        self.assertEqual(rs.wake_reason(dict(wait, until=now - 1), now, timed=False), "")
+        rs.news("closed", "", "OLD-1")
+        self.assertEqual(rs.wake_reason(dict(wait, since=now + 10), now), "")
+        self.assertEqual(rs.wake_reason(dict(wait, since=now - 10), now), "an owed item was closed")
+        rs.news("ruling", "go", "R-1")
+        self.assertEqual(rs.wake_reason(dict(wait, since=now + 10), now), "an unseen ruling")
+        (self.tmp / "runner.rc").write_text("0")
+        self.assertTrue(rs.wake_reason(wait, now).endswith("runner.rc exists"))
+
+    def test_a_waited_round_does_not_count_as_no_advance(self):
+        t = tracker()
+        t.main_at_start = "a"
+        for _ in range(CFG.max_no_advance + 1):
+            self.assertIsNone(rs.after_round(CFG, t, recycled=False, main_sha="a", waited=True))
+        self.assertEqual(t.no_advance, 0)
+        self.assertIsNotNone(
+            [rs.after_round(CFG, t, recycled=False, main_sha="a") for _ in range(CFG.max_no_advance)][-1]
+        )
+
+    def test_a_wait_starts_the_next_round_on_its_path_and_survives_a_restart(self):
+        begun = []
+        self.open_round(1.0)
+        (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
+        rc = self.tmp / "runner.rc"
+        self.assertEqual(rs.complete("continue", "", lambda _c, _t: (0, ""), wake_on=str(rc)), 0)
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        sup.begin_round = begun.append
+        self.assertTrue(sup.resume_wait(rs.time.time()))  # a restarted supervisor keeps waiting
+        self.assertEqual(sup.t.round, 7)
+        self.assertTrue(sup.step())
+        self.assertEqual(begun, [])
+        rc.write_text("0")
+        self.assertTrue(sup.step())
+        self.assertEqual(begun, [8])
+        self.assertIsNone(sup.wait)
+
+    def test_a_cause_wait_also_ends_on_its_wake_path(self):
+        sup = rs.Supervisor(rs.with_overrides(CFG, ["poll_s=0"]), (), FakeHerdr([]))
+        now = rs.time.time()
+        (self.tmp / "up.flag").write_text("")
+        wake = {"path": str(self.tmp / "up.flag"), "until": now + 3600, "since": now}
+        route = rs.Action("wait", "r", cause="service-down", until=now + 3600, wake=wake)
+        with mock.patch.object(rs.time, "sleep", side_effect=AssertionError("slept")):
+            self.assertTrue(sup.wait_until(route))
 
 
 class HerdrTests(unittest.TestCase):
