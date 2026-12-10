@@ -23,7 +23,9 @@ Wait on a background run by its process ID: keep `$!`, then `wait PID` in the sa
 pattern: the waiting shell's own command line contains the pattern, so the wait never ends. When the
 run ends, read its exit status and log before assuming its output exists.
 
-Review the diff for defects, secrets and private material. Commit/push/open a PR when the assignment
+Review the diff for defects, secrets and private material, and for runtime files a run left in the
+tree (pid, lock or socket files, local server state): do not commit them, and add them to the
+ignore file. Commit/push/open a PR when the assignment
 or user authorizes publication. Open the PR ready for review, not as a draft, unless the assignment
 asks for a draft: undrafting is a separate step the merge path may not be permitted to take. Return [result metadata](../../templates/result.json), including the
 actual head, packet digest, PR and command evidence. Required acceptance evidence stays in the PR or

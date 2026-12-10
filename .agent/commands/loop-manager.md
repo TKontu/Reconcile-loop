@@ -38,6 +38,12 @@ At handoff, rewrite `.agent-runs/loop-manager/HANDOFF.md` with the same four top
   longer exists (after a restart), report it and check the lane's result file and PR.
 - Do not press the loop's stop controls or clear a halt unless the operator asks. A standing watch
   the operator set up (below) is such a request, within its own conditions.
+- Exception the operator may delegate: merging PRs in a second repository (for example a private
+  scope or data repo) that the planner may not merge itself. The planner posts a dashboard `open`
+  note naming the PR once its review passed. Merge only on that note, only when the note says it is
+  ready to merge rather than ready for review, pinned to the head it names
+  (`--match-head-commit`), then pull that repo's local checkout and post a `result` note that closes
+  the `open` one. Write the delegation down in your handoff.
 
 ## Standing watch
 
@@ -52,6 +58,19 @@ when any of these holds:
   driver has exited or written its done status, or its tab is back at the shell;
 - the round waits on the operator for an item the project's merge or decision policy gives the
   planner. Name the ruling that gives it to the planner when you brief the new planner.
+
+Each check also looks at what the loop cannot see itself:
+
+- `open` notes addressed to the loop manager (for example a second-repo PR ready to merge).
+- Carried long-running service lanes (a review server, a dashboard): a lane listed as carried but
+  `dead` in `lanes.py status` is not restarted by the loop. Report it once with its recorded resume
+  command; restart it only if the operator says so.
+- A PR the merge guard refuses for a reason the planner cannot fix in its own round, such as a
+  takeover recorded against a round that has already closed. Do not merge it yourself unless the
+  operator allowed it. Report it with the exact merge command, and tell the next planner to record
+  the takeover against its own round and re-run the gate.
+- After a backoff note ("main unchanged across N rounds"), find what held main still: often a lane
+  that finished but still counts as running. Report it with the lane name.
 
 Restart: `python3 $S stop` if a loop is running, wait until its process exits, close only the tabs
 labelled `round-planner-<repo>` and `round-loop-<repo>`, pull, then `python3 $S clear-halt` and
@@ -94,8 +113,22 @@ If the operator says not to record something, write nothing anywhere.
 
 From a Herdr pane in the project root, with `S=scripts/round_supervisor.py`, after checking that no
 loop is live: `python3 $S clear-halt`, `python3 $S up [--for 8h]`, `python3 $S stop-after-round`.
+The supervisor refuses to start while another Claude session is working in the checkout, and this
+session counts. If its pane shows `refusing: other Claude sessions are working in ...` and names only
+your own pane, run `python3 $S run --allow-other` in that pane. Confirm a new `adopted` or
+`started` line in `supervisor.log`.
 After a machine restart Herdr agents and tabs are gone: check Herdr is running and tell the next
 planner about any carried lane whose agent is gone.
+
+## Cleaning up workspaces
+
+When the operator asks, remove finished worktrees and their idle agent tabs. Lane cleanup covers
+only lanes it recorded. Also sweep `git worktree list` for subagent, scratch and ad hoc worktrees.
+Remove a worktree only when it has no uncommitted changes, is not locked, and its branch's PR is
+merged or closed (or a detached HEAD already on the default branch). Close only idle tabs whose
+working directory is a removed worktree. Keep carried lanes, the planner, loop and manager tabs,
+open PRs, and anything without a PR. List worktrees that have uncommitted changes and ask before
+forcing them; never force a lock.
 
 ## Replies
 
