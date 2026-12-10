@@ -15,19 +15,30 @@ writes its exit code and time to ``runner.rc``. Outside Herdr a command lane run
 ``status`` probes each record: ``running``, ``done`` (rc 0; write-up owed), ``recorded`` (written
 up, set by ``recorded``), ``blocked`` (non-zero rc, or the agent waits on approval), ``dead`` (no
 process and no rc; prints the resume command) or ``unknown`` (Herdr cannot be asked). An idle agent
-is still ``running``: only its result and PR say it finished.
+is still ``running``: only its result and PR say it finished. A lane started with ``--result FILE``
+probes ``done`` once that file exists and is not empty, even while its process or agent is still
+alive, so a lane whose driver never exits does not hold the loop.
 
 ``cleanup`` releases finished lanes; a dry run unless ``--go``. Lane worktrees are registered
 worktrees at a sibling path (``<repo>-...``) or a record's cwd. One is removed with plain
-``git worktree remove`` once the newest PR on its branch is merged or closed and none is open.
+``git worktree remove`` once the newest PR on its branch is merged or closed and none is open,
+or, for a ``recorded`` lane, once its branch has no PR or its tree is detached and its HEAD is on a
+remote branch. Untracked launchers (``run.sh``, ``*_runner.sh``), caches and main-checkout copies
+(``.env``, ``HANDOFF.md``, ``.claude/settings.local.json``) never make a tree ``dirty``, and a
+``recorded`` lane is no longer held by a HANDOFF ``carried`` line. A tree holding a non-empty
+ignored file that is not disposable (raw data, a run database, an output dir) is held as
+``raw-store``, since ``git worktree remove`` would delete it.
 A lane tab is closed with ``herdr tab close`` only when every pane in it is settled, its worktree
-is gone or removed in this run and its lane is not carried. Anything uncertain is held and
-reported, never forced: ``carried`` (HANDOFF.md names it), ``no-pr``, ``open-pr``, ``dirty``,
-``unpushed``, ``busy`` (a process has its cwd inside; ``busy-unknown`` without /proc),
-``lane <x> <state>`` (its record is not done or recorded), ``active`` and ``foreign`` (a pane
-outside the lane paths). Planner, loop, supervisor, manager and review-server tabs are never closed.
+is gone or removed in this run and its lane is not carried. A pane that reports a parent dir (not
+a lane path) is attributed to the tab's recorded lane worktree when the record names one and no
+pane reports a lane path. Anything uncertain is held and reported, never forced: ``carried``
+(HANDOFF.md names it), ``detached``, ``detached-unpushed``, ``no-pr``, ``open-pr``, ``dirty``,
+``unpushed``, ``raw-store``, ``busy`` (a process has its cwd inside; ``busy-unknown`` without
+/proc), ``lane <x> <state>`` (its record is not done or recorded), ``active`` and ``foreign`` (a
+pane outside the lane paths and no recorded lane worktree to attribute the tab to). Planner, loop,
+supervisor, manager and review-server tabs are never closed.
 
-    start LANE --cwd DIR (--cmd SCRIPT | --agent KIND) [--branch B] | status [--json]
+    start LANE --cwd DIR (--cmd SCRIPT | --agent KIND) [--branch B] [--result FILE] | status [--json]
     recorded LANE [--note TEXT] | cleanup [--go]
 """
 
@@ -234,8 +245,14 @@ def start(
     prefix: str | None = None,
     seams: Seams | None = None,
     env: Mapping[str, str] | None = None,
+    result: Path | None = None,
 ) -> dict[str, Any]:
-    """Launch the lane outside the caller's session and return its saved record."""
+    """Launch the lane outside the caller's session and return its saved record.
+
+    ``result``: the file the lane writes when its work is finished (relative paths resolve
+    against ``cwd``). Once it exists and is not empty the lane probes ``done`` even while its
+    process or agent is still alive, so a lane that never exits does not hold the loop.
+    """
     seams = seams or default_seams()
     env = os.environ if env is None else env
     if not LANE_RE.fullmatch(lane):
@@ -266,15 +283,20 @@ def start(
     out.mkdir(parents=True, exist_ok=True)
     for stale in ("runner.pid", "runner.rc"):  # an earlier run's files must never be read
         (out / stale).unlink(missing_ok=True)
+    result_file = (cwd / result).resolve() if result is not None else None
+    if result_file is not None and result_file.exists():
+        raise LaneError(f"result file {result_file} already exists; a new run must not read it")
     resume = [sys.executable, "scripts/lanes.py", "start", lane, "--cwd", str(cwd)]
     resume += ["--agent", agent] if agent is not None else ["--cmd", str(cmd)]
     resume += ["--branch", branch] if branch else []
+    resume += ["--result", str(result_file)] if result_file is not None else []
     record: dict[str, Any] = {
         "lane": lane, "label": label, "agent": "", "tab_id": "", "pane_id": "",
         "cwd": str(cwd.resolve()), "branch": branch, "kind": agent or "cmd",
         "pid_file": str(out / "runner.pid"), "log": str(out / "runner.log"),
         "rc_file": str(out / "runner.rc"), "resume_cmd": shlex.join(resume),
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "recorded": "",
+        "result_file": str(result_file or ""),
     }  # fmt: skip
     wrapper = None
     if cmd is not None:
@@ -321,6 +343,9 @@ def probe(record: Mapping[str, Any], seams: Seams) -> tuple[str, str]:
     if record.get("rc_file") and rc_file.is_file():
         rc = _first_int(rc_file)
         return ("done", f"rc 0 ({rc_file})") if rc == 0 else ("blocked", f"rc {rc} ({rc_file})")
+    result_file = Path(str(record.get("result_file") or ""))
+    if record.get("result_file") and result_file.is_file() and result_file.stat().st_size:
+        return "done", f"result {result_file} written; its process may still be alive"
     pid_file = Path(str(record["pid_file"])) if record.get("pid_file") else None
     pid = _first_int(pid_file) if pid_file else None
     if pid is not None and pid_file and seams.pid_alive(pid, str(pid_file.parent / "live_runner.sh")):
@@ -396,28 +421,108 @@ def _worktrees(seams: Seams) -> dict[str, str]:
     return trees
 
 
-def _tree_hold(path: str, branch: str, seams: Seams) -> str | None:
-    """Why this lane worktree must stay (busy aside), or None when its work is finished."""
+# Untracked files that never make a lane tree dirty: launchers, caches and main-checkout copies.
+DISPOSABLE_NAMES = frozenset(
+    {".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
+DISPOSABLE_PATHS = frozenset({".env", "HANDOFF.md", ".claude/settings.local.json"})
+LAUNCHER_RE = re.compile(r"run\.sh|[\w.-]*_runner\.sh")
+
+
+def disposable(rel: str) -> bool:
+    """A lane's own launcher, a cache dir or a main-checkout copy, matched by relative path."""
+    path = Path(rel.strip('"').rstrip("/"))
+    if not path.parts:
+        return False
+    if path.as_posix() in DISPOSABLE_PATHS or any(p in DISPOSABLE_NAMES for p in path.parts):
+        return True
+    return len(path.parts) == 1 and bool(LAUNCHER_RE.fullmatch(path.name))
+
+
+def _dirty(path: str, seams: Seams) -> bool:
+    """Uncommitted work: any tracked change, or an untracked file that is not disposable."""
+    rc, out = seams.run(["git", "-C", path, "status", "--porcelain"], 60)
+    if rc:
+        return True
+    return any(not (ln.startswith("?? ") and disposable(ln[3:])) for ln in out.splitlines() if ln)
+
+
+def _holds_raw(path: str, seams: Seams) -> str | None:
+    """The first ignored path in the tree that holds data, or None (RS-01, LR-01).
+
+    ``git status`` never reports ignored files and ``git worktree remove`` deletes them, so a
+    tree holding any non-empty ignored path that is not :func:`disposable` (raw bodies under
+    ``data/``, a run database, an output dir) is kept for an operator to move it out. The same
+    rule applies inside an ignored directory: it holds the tree only through a non-empty,
+    non-symlink, non-disposable file; empty files and empty directories never hold it (LR-06).
+    """
+    cmd = ["git", "-C", path, "ls-files", "--others", "--ignored", "--exclude-standard"]
+    rc, out = seams.run([*cmd, "--directory"], 60)
+    if rc:
+        return "(ignored files unknown)"
+    tree = Path(path)
+    for rel in sorted(ln.strip().strip('"') for ln in out.splitlines() if ln.strip()):
+        if disposable(rel):
+            continue
+        target = tree / rel.rstrip("/")
+        if target.is_file() and not target.is_symlink():
+            if target.stat().st_size:
+                return rel
+        elif target.is_dir() and not target.is_symlink():
+            for p in target.rglob("*"):
+                if p.is_symlink() or not p.is_file() or not p.stat().st_size:
+                    continue
+                if not disposable(p.relative_to(tree).as_posix()):
+                    return rel
+    return None
+
+
+def _clear_disposable(path: str, seams: Seams) -> tuple[int, str]:
+    """Delete untracked disposable files, which make plain ``git worktree remove`` refuse."""
+    rc, out = seams.run(["git", "-C", path, "status", "--porcelain"], 60)
+    if rc:
+        return rc, out
+    junk = [ln[3:].strip('"') for ln in out.splitlines() if ln.startswith("?? ")]
+    junk = [rel for rel in junk if disposable(rel)]
+    if not junk:
+        return 0, ""
+    return seams.run(["git", "-C", path, "clean", "-fdx", "--", *junk], 60)
+
+
+def _unpushed(path: str, seams: Seams) -> bool:
+    """HEAD has commits on no remote branch (origin/main included)."""
+    rc, out = seams.run(["git", "-C", path, "rev-list", "HEAD", "--not", "--remotes"], 60)
+    return bool(rc or out)
+
+
+def _tree_hold(path: str, branch: str, seams: Seams, recorded: bool = False) -> str | None:
+    """Why this lane worktree must stay (busy aside), or None when its work is finished.
+
+    ``recorded``: the lane's record is written up, so a detached tree or a branch with no PR is
+    released once nothing in it is uncommitted or unpushed.
+    """
     if not branch:
-        return "detached"
-    rc, out = seams.run(["gh", "pr", "list", "--head", branch, "--state", "all", "--json", "state"], 60)
+        if not recorded:
+            return "detached"
+        if _dirty(path, seams):
+            return "dirty"
+        return "detached-unpushed" if _unpushed(path, seams) else None
+    rc, out = seams.run(
+        ["gh", "pr", "list", "--head", branch, "--state", "all", "--json", "state"], 60
+    )
     if rc:
         return "unreachable"
     try:
         states = [pr["state"] for pr in json.loads(out or "[]")]
     except (json.JSONDecodeError, KeyError, TypeError):
         return "unreachable"
-    if not states:
+    if not states and not recorded:
         return "no-pr"
     if "OPEN" in states:
         return "open-pr"
-    rc, out = seams.run(["git", "-C", path, "status", "--porcelain"], 60)
-    if rc or out:
+    if _dirty(path, seams):
         return "dirty"
-    rc, out = seams.run(["git", "-C", path, "rev-list", "HEAD", "--not", "--remotes"], 60)
-    if rc or out:
-        return "unpushed"
-    return None
+    return "unpushed" if _unpushed(path, seams) else None
 
 
 def _inside(path: str, cwds: Iterable[str]) -> bool:
@@ -460,10 +565,13 @@ def cleanup(
             continue
         record = by_cwd.get(path)
         names = [path, Path(path).name, *((record["label"], record["lane"]) if record else ())]
-        if _is_carried(names, carried):
+        recorded = bool(record) and record["state"] == "recorded"  # type: ignore[index]
+        if not recorded and _is_carried(names, carried):
             holds[path] = "carried"
         else:
-            holds[path] = record_hold(record) or _tree_hold(path, branch, seams)
+            holds[path] = record_hold(record) or _tree_hold(path, branch, seams, recorded)
+        if not holds[path] and (held := _holds_raw(path, seams)):
+            holds[path] = f"raw-store {held}"
 
     tabs_result = _herdr(seams, "tab", "list")
     panes_result = _herdr(seams, "pane", "list") if _ok(tabs_result) else None
@@ -481,16 +589,30 @@ def cleanup(
         paths = {c.removesuffix(DELETED) for c in raw}
         statuses = {p.get("agent_status") for p in mine}
         record = by_label.get(label)
+        hold: str | None = None
         if statuses - SETTLED:
             hold = "active: " + ",".join(sorted(str(s) for s in statuses - SETTLED))
-        elif _is_carried([label, *paths, *((record["lane"],) if record else ())], carried):
+        elif (not record or record["state"] != "recorded") and _is_carried(
+            [label, *paths, *((record["lane"],) if record else ())], carried
+        ):
             hold = "carried"
         elif hold := record_hold(record):
             pass
         elif not paths or not all(
             lane_path(c.removesuffix(DELETED)) and (c.endswith(DELETED) or c in trees) for c in raw
         ):
-            hold = "foreign"  # only a registered lane worktree, or one already deleted
+            home = str(record.get("cwd") or "") if record else ""
+            if (
+                record
+                and lane_path(home)
+                and raw
+                and all(c and not lane_path(c.removesuffix(DELETED)) for c in raw)
+            ):
+                paths = {home}  # a pane reports a parent dir; the record names the lane worktree
+                if any(p in trees and holds.get(p) for p in paths):
+                    hold = "worktree-kept"
+            else:
+                hold = "foreign"  # a pane outside the lane paths, with no record to attribute it to
         elif any(p in trees and holds.get(p) for p in paths):
             hold = "worktree-kept"
         else:
@@ -523,7 +645,9 @@ def cleanup(
         elif not go:
             report.append(f"would remove {path} ({branch})")
         else:
-            rc, out = seams.run(["git", "worktree", "remove", path], 120)
+            rc, out = _clear_disposable(path, seams)
+            if not rc:
+                rc, out = seams.run(["git", "worktree", "remove", path], 120)
             if rc:
                 report.append(f"hold {path} ({branch}): remove failed: {out[:160]}")
             else:
@@ -544,6 +668,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     how.add_argument("--cmd", type=Path, help="launcher script, run under the pid/log/rc wrapper")
     how.add_argument("--agent", help="Herdr agent kind, e.g. claude or codex")
     start_p.add_argument("--branch", default="", help="the lane's branch, for the record")
+    start_p.add_argument(
+        "--result", type=Path, help="file the lane writes when finished; marks it done even if alive"
+    )
     status_p = sub.add_parser("status", help="probe every recorded lane")
     status_p.add_argument("--json", action="store_true")
     rec_p = sub.add_parser("recorded", help="mark a finished lane as written up")
@@ -554,7 +681,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.action == "start":
-            record = start(args.lane, cwd=args.cwd, cmd=args.cmd, agent=args.agent, branch=args.branch)
+            record = start(
+                args.lane, cwd=args.cwd, cmd=args.cmd, agent=args.agent, branch=args.branch,
+                result=args.result,
+            )  # fmt: skip
             print(f"started {record['label']} in {record['cwd']}")
             if record["agent"]:
                 print(f'next: herdr agent prompt {record["agent"]} "<the lane\'s full task>"')

@@ -4,3 +4,5 @@ HANDOFF.md
 .env.*
 !.env.example
 __pycache__/
+*.pid
+*.sock

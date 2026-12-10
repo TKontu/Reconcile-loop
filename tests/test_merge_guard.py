@@ -93,6 +93,91 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.guard(gh), 1)
 
 
+class CiTests(unittest.TestCase):
+    def test_a_failed_ci_check_refuses_and_pending_or_passed_does_not(self):
+        cases = {
+            "failure": ([{"name": "test", "conclusion": "FAILURE"}], 1),
+            "status error": ([{"__typename": "StatusContext", "context": "ci", "state": "ERROR"}], 1),
+            "pending": ([{"name": "test", "conclusion": None, "status": "IN_PROGRESS"}], 0),
+            "passed": ([{"name": "test", "conclusion": "SUCCESS"}], 0),
+            "none": ([], 0),
+        }
+        for label, (rollup, rc) in cases.items():
+            with self.subTest(label):
+                gh = FakeGh(statusCheckRollup=rollup)
+                self.assertEqual(mg.guard(7, HEAD, run=gh, policy=POLICY), rc)
+                self.assertEqual(bool(gh.merges()), rc == 0)
+
+
+class LedgerTests(unittest.TestCase):
+    """`require_result`: a passing local-gate result at the reviewed head, or reconcile evidence."""
+
+    POLICY = mg.Policy(
+        branch="main", method="merge", operator_paths=(".claude/*",), require_result=True,
+        gate=("unittest",), record_paths=("todo.md", "docs/runs/*"),
+    )  # fmt: skip
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ledger = Path(tmp.name) / ".agent-runs"
+
+    def checks(self, status="passed", command="python3 -m unittest discover -s tests"):
+        return [{"command": [command], "status": status}]
+
+    def result(self, checks, head=HEAD, round_id="R1"):
+        root = self.ledger / round_id
+        (root / "results").mkdir(parents=True, exist_ok=True)
+        (root / "results" / "A1.json").write_text(json.dumps({"head_sha": head, "checks": checks}))
+        manifest = {"version": 1, "id": round_id, "assignments": {"A1": {"results": ["results/A1.json"]}}}
+        (root / "round.json").write_text(json.dumps(manifest))
+
+    def reconcile(self, checks, head=HEAD):
+        root = self.ledger / "R2"
+        root.mkdir(parents=True, exist_ok=True)
+        data = {"head_sha": head, "checks": checks}
+        (root / f"reconcile-{head[:12]}.json").write_text(json.dumps(data))
+
+    def guard(self, gh):
+        return mg.guard(7, HEAD, run=gh, policy=self.POLICY, ledger=self.ledger)
+
+    def test_a_passing_complete_result_at_the_head_allows_the_merge(self):
+        self.result(self.checks())
+        self.assertEqual(self.guard(FakeGh()), 0)
+
+    def test_a_missing_failed_or_incomplete_result_refuses(self):
+        cases = {
+            "none": None,
+            "failed": self.checks(status="failed"),
+            "missing gate": self.checks(command="ruff check ."),
+            "other head": "other",
+        }
+        for label, checks in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                if checks == "other":
+                    self.result(self.checks(), head="b" * 40)
+                elif checks is not None:
+                    self.result(checks)
+                gh = FakeGh()
+                self.assertEqual(self.guard(gh), 1)
+                self.assertEqual(gh.merges(), [])
+
+    def test_a_records_only_pr_may_merge_on_reconcile_evidence(self):
+        self.reconcile(self.checks())
+        self.assertEqual(self.guard(FakeGh(files=("todo.md", "docs/runs/R2.md"))), 0)
+
+    def test_reconcile_evidence_does_not_cover_other_files_or_a_failed_gate(self):
+        self.reconcile(self.checks())
+        self.assertEqual(self.guard(FakeGh(files=("todo.md", "src/app.py"))), 1)
+        self.setUp()
+        self.reconcile(self.checks(status="failed"))
+        self.assertEqual(self.guard(FakeGh(files=("todo.md",))), 1)
+
+    def test_without_require_result_the_ledger_is_not_read(self):
+        self.assertEqual(mg.guard(7, HEAD, run=FakeGh(), policy=POLICY, ledger=self.ledger), 0)
+
+
 class PolicyTests(unittest.TestCase):
     def config(self, text):
         tmp = tempfile.TemporaryDirectory()
@@ -127,6 +212,20 @@ class PolicyTests(unittest.TestCase):
     def test_an_unreadable_config_or_bad_method_fails_closed(self):
         for text in ("[project\n", '[merge_guard]\nmethod = "force"\n',
                      '[merge_guard]\noperator_paths = "x"\n'):  # fmt: skip
+            with self.subTest(text):
+                with self.assertRaises(mg.GuardError):
+                    mg.load_policy(self.config(text))
+
+    def test_the_local_gate_rule_is_read_from_config(self):
+        root = self.config(
+            '[merge_guard]\nrequire_result = true\ngate = ["pytest"]\nrecord_paths = ["todo.md"]\n'
+        )
+        policy = mg.load_policy(root)
+        self.assertEqual(
+            (policy.require_result, policy.gate, policy.record_paths),
+            (True, ("pytest",), ("todo.md",)),
+        )
+        for text in ('[merge_guard]\nrequire_result = "yes"\n', '[merge_guard]\ngate = "pytest"\n'):
             with self.subTest(text):
                 with self.assertRaises(mg.GuardError):
                     mg.load_policy(self.config(text))
