@@ -6,7 +6,11 @@ Confirm current head, review, required checks, mergeability and existing merge a
 each candidate. Ask only for a missing approval on a concrete reviewed change. Do not infer authority
 from a ready verdict. Resolve conflicts deliberately and renew affected checks; never force-push.
 
-Merge serially using the project's approved Git/PR method. Verify each actual merge and refresh the
+Merge serially using the project's approved Git/PR method. With `scripts/merge_guard.py` that is
+`python3 scripts/merge_guard.py PR --head FULL_REVIEWED_HEAD`: it refuses a failed CI check and,
+under `[merge_guard] require_result`, a head without a passing local-gate result. A records-only
+reconcile PR passes on `python3 scripts/round.py reconcile-result ROUND --head SHA --result FILE`.
+Verify each actual merge and refresh the
 local default branch between merges. Reassess remaining work if shared assumptions changed. Then:
 
 ```sh

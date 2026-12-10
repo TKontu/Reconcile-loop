@@ -34,6 +34,7 @@ supervisor only reads its records for the dashboard.
 ```sh
 L=scripts/lanes.py
 python3 $L start sweep --cwd ../proj-lanes/sweep --cmd run_sweep.sh   # or --agent claude|codex
+                             # [--result out/lane-result.json]: done once written
 python3 $L status            # running, done, recorded, blocked, dead (with its resume command), unknown
 python3 $L recorded sweep --note "round 12, PR #40"
 python3 $L cleanup           # dry run; --go acts
@@ -44,13 +45,21 @@ python3 $L cleanup           # dry run; --go acts
   `runner.log` and `runner.rc` (exit code and time) under `.agent-runs/lanes/<lane>/`, next to the
   `lane.json` record. Outside Herdr a `--cmd` lane is detached with `setsid -f nohup`.
 - `status` never reads Herdr's `idle` as finished: an idle agent lane stays `running` until its
-  result and PR are checked and it is marked `recorded`. A recycled pid reads as gone.
+  result and PR are checked and it is marked `recorded`. A recycled pid reads as gone. A lane
+  started with `--result FILE` reads `done` once that file exists and is not empty, even if its
+  driver never exits, so a finished lane does not keep rounds waiting.
 - `cleanup --go` runs after `/merge-round` and before `/handoff`. It closes a lane tab only when
   every pane in it is settled, the lane is not carried in `HANDOFF.md`, its record (if any) is
   `done` or `recorded`, and its worktree is finished or gone. A tab carried by name protects its
   worktree as well. It then removes, with plain `git worktree remove`, each lane worktree (a
   sibling `<repo>-...` path or a recorded lane cwd) whose newest PR is merged or closed and none is
-  open. It holds and reports anything carried, dirty, unpushed, busy, without a PR or still live.
+  open. It holds and reports anything carried, dirty, unpushed, busy, without a PR or still live,
+  and a tree holding non-empty ignored data (`raw-store`), which `git worktree remove` would
+  delete. Untracked launchers, caches and main-checkout copies (`.env`, `HANDOFF.md`) are cleared
+  first and never count as dirty. A `recorded` lane is released even when HANDOFF.md still carries
+  it, and its detached or PR-less tree once nothing in it is uncommitted or unpushed.
+- The supervisor checks lane records every fingerprint interval. A lane HANDOFF.md carries that
+  reads `dead` gets one dashboard `issue` per episode; it is not relaunched by the supervisor.
   Protected tabs (planner, loop, supervisor, manager, review server), other repos' tabs and tabs
   outside the lane paths are never closed. The round carries every held lane with its reason.
 
@@ -157,7 +166,9 @@ The dashboard shows state, time limit, lanes, items owed by the operator and a s
 (`j`/`k`); `s` toggles stop-after-round and `q` closes only the view. The orchestrator fills the feed
 with `note` (at most 140 characters). A restarted supervisor adopts the open round rather than
 starting another. `run` refuses if another Claude session is working in the checkout
-(`--allow-other` overrides), if `HALT` exists, or if another supervisor holds the lock.
+(`--allow-other` overrides), if `HALT` exists, or if another supervisor holds the lock. The
+operator's loop-manager session does not count: name its Herdr agent `loop-manager-<repo>` (or
+list its name in `[supervisor] manager_names`); a terminal title naming `loop-manager` also works.
 
 To watch the loop from a separate session, use the [loop-manager](commands/loop-manager.md) helper.
 

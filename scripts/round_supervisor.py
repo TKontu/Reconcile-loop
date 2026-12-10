@@ -71,7 +71,21 @@ def repo_names(root: Path, config: dict[str, Any]) -> dict[str, str]:
         "agent": f"round-planner-{slug}",
         "loop_tab": f"round-loop-{slug}",
         "lane_prefix": f"live-{slug}-",
+        "manager": f"loop-manager-{slug}",
     }
+
+
+def is_manager(agent: dict[str, Any], config: dict[str, Any], names: dict[str, str]) -> bool:
+    """The operator's loop-manager session: it watches the loop, so it never blocks a start.
+
+    Matched by its Herdr agent name (`loop-manager-<slug>`, or any name in
+    `[supervisor] manager_names`) or by a terminal title that names the loop-manager command.
+    """
+    wanted = {names["manager"], *config.get("supervisor", {}).get("manager_names", [])}
+    if agent.get("name") in wanted:
+        return True
+    title = str(agent.get("terminal_title_stripped") or agent.get("terminal_title") or "")
+    return "loop-manager" in title.lower()
 
 
 CONFIG = project_config()
@@ -500,6 +514,7 @@ class Supervisor:
         self.print_last = ""
         self.fp: str | None = None
         self.fp_at = 0.0
+        self.lanes_at = 0.0
 
     def preflight(self, *, allow_other: bool) -> None:
         if os.environ.get("HERDR_ENV") != "1":
@@ -516,6 +531,7 @@ class Supervisor:
             and a.get("name") != AGENT
             and a.get("pane_id") != os.environ.get("HERDR_PANE_ID")
             and a.get("agent_status") == "working"
+            and not is_manager(a, CONFIG, NAMES)
         ]
         if others and not allow_other:
             sys.exit(f"refusing: other Claude sessions are working in {ROOT}: {others}")
@@ -607,6 +623,39 @@ class Supervisor:
             log("outward progress")
         self.fp = new
 
+    def check_dead_lanes(self, now: float) -> None:
+        """One dashboard issue per episode for a carried lane whose process is gone.
+
+        The planner never relaunches a carried lane by itself, so a dead one (a review server, a
+        long sweep) would stay dead unnoticed. Reported labels persist in `dead_lanes.json` and
+        clear once the lane is no longer dead, so a later death is reported again.
+        """
+        if now - self.lanes_at < self.cfg.fingerprint_s:
+            return
+        self.lanes_at = now
+        mod = _lanes_module()
+        if mod is None:
+            return
+        try:
+            rows = mod.status_rows(ROOT)
+            handoff = ROOT / "HANDOFF.md"
+            carried = mod.carried_lines(handoff.read_text() if handoff.is_file() else "")
+        except Exception:  # noqa: BLE001 - an optional helper must not stop the round
+            return
+        dead = {}
+        for row in rows:
+            names = [str(row.get(k) or "") for k in ("label", "lane", "cwd")]
+            if row.get("state") == "dead" and mod._is_carried([n for n in names if n], carried):
+                dead[str(row["label"])] = str(row.get("resume_cmd") or "")
+        path = STATE / "dead_lanes.json"
+        reported = set((_load(path) or {}).get("labels", []))
+        fresh, now_dead = dead_lane_episodes(set(dead), reported)
+        for label in fresh:
+            news("issue", f"Carried lane {label} is dead; resume it or stop carrying it"[:NOTE_MAX], label)
+            log(f"carried lane {label} dead; resume: {dead[label]}")
+        if now_dead != reported:
+            _dump(path, {"labels": sorted(now_dead)})
+
     def halt(self, reason: str) -> None:
         _dump(STATE / "HALT", {"reason": reason, "round": self.t.round, "at": time.time()})
         log(f"HALT: {reason}")
@@ -633,6 +682,7 @@ class Supervisor:
         """One poll; False ends the supervisor."""
         now = time.time()
         self.refresh_progress(now)
+        self.check_dead_lanes(now)
         action = decide(self.cfg, self.t, self.observe(now))
         if action.kind != "wait" or action.reason != self.print_last:
             log(f"round {self.t.round}: {action.kind} {action.reason}")
@@ -842,8 +892,13 @@ def render(view: dict[str, Any], width: int, rows: int, offset: int) -> list[str
     return [*top, *shown, *[""] * (room - len(shown)), _paint(keys, "2")]
 
 
-def lane_states(herdr: Herdr) -> tuple[list[tuple[str, str]], str]:
-    """Lane state from scripts/lanes.py records when present, else each lane agent's Herdr state."""
+def dead_lane_episodes(dead: set[str], reported: set[str]) -> tuple[list[str], set[str]]:
+    """Lanes newly dead since the last check, and the set to remember for the next one."""
+    return sorted(dead - reported), set(dead)
+
+
+def _lanes_module() -> Any:
+    """scripts/lanes.py, or None when it is absent or broken (it is an optional helper)."""
     try:
         spec = importlib.util.spec_from_file_location("lanes", LANES)
         if spec is None or spec.loader is None:
@@ -851,7 +906,16 @@ def lane_states(herdr: Herdr) -> tuple[list[tuple[str, str]], str]:
         mod = importlib.util.module_from_spec(spec)
         sys.modules.setdefault("lanes", mod)
         spec.loader.exec_module(mod)
-        rows = mod.status_rows(ROOT)
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def lane_states(herdr: Herdr) -> tuple[list[tuple[str, str]], str]:
+    """Lane state from scripts/lanes.py records when present, else each lane agent's Herdr state."""
+    try:
+        mod = _lanes_module()
+        rows = mod.status_rows(ROOT) if mod is not None else []
     except Exception:  # noqa: BLE001 - the dashboard must never die on an optional helper
         rows = []
     if rows:

@@ -18,12 +18,23 @@ Operator-owned paths: `.agent/config.toml`, `.claude/*` and this script always; 
 when that is unset, the `[project] architecture` and `decisions` records the config declares.
 `[merge_guard] method` is `merge` (default), `squash` or `rebase`. A config that cannot be read
 or a malformed `[merge_guard]` refuses every merge.
+
+A CI check that concluded failed (failure, error, cancelled, timed out, action required) refuses;
+pending, in-progress or absent CI does not block.
+
+Optional local-gate rule, `[merge_guard] require_result = true`: the round ledger (`.agent-runs/`,
+written by scripts/round.py) must hold a result for exactly the reviewed head whose checks all
+passed and whose joined commands contain every string in `[merge_guard] gate` (for example
+`["pytest", "ruff check"]`). A records-only PR, one whose every changed file matches
+`[merge_guard] record_paths` (for example `["todo.md", "docs/runs/*"]`), may instead pass on a
+result stored for exactly that head by `scripts/round.py reconcile-result`, in any round.
 """
 
 from __future__ import annotations
 
 import argparse
 import fnmatch
+import importlib.util
 import json
 import re
 import subprocess
@@ -37,6 +48,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 ALWAYS = (".agent/config.toml", ".claude/*", "scripts/merge_guard.py")
 METHODS = ("merge", "squash", "rebase")
+LEDGER = ROOT / ".agent-runs"
+FAILED_CI = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"}
 Run = Callable[[Sequence[str]], tuple[int, str]]
 
 
@@ -49,6 +62,16 @@ class Policy:
     branch: str
     method: str
     operator_paths: tuple[str, ...]
+    require_result: bool = False
+    gate: tuple[str, ...] = ()
+    record_paths: tuple[str, ...] = ()
+
+
+def _patterns(guard: dict[str, Any], key: str) -> tuple[str, ...]:
+    value = guard.get(key, [])
+    if not (isinstance(value, list) and all(isinstance(p, str) and p for p in value)):
+        raise GuardError(f"[merge_guard] {key} must be a list of strings")
+    return tuple(value)
 
 
 def load_policy(root: Path = ROOT) -> Policy:
@@ -72,10 +95,16 @@ def load_policy(root: Path = ROOT) -> Policy:
         extra = list(configured)
     else:
         raise GuardError("[merge_guard] operator_paths must be a list of path patterns")
+    require_result = guard.get("require_result", False)
+    if not isinstance(require_result, bool):
+        raise GuardError("[merge_guard] require_result must be true or false")
     return Policy(
         branch=str(project.get("default_branch", "main")),
         method=method,
         operator_paths=tuple(dict.fromkeys([*ALWAYS, *extra])),
+        require_result=require_result,
+        gate=_patterns(guard, "gate"),
+        record_paths=_patterns(guard, "record_paths"),
     )
 
 
@@ -97,7 +126,7 @@ def _run(cmd: Sequence[str]) -> tuple[int, str]:
 
 
 def view(pr: int, run: Run) -> dict[str, Any]:
-    fields = "state,isDraft,mergeable,headRefOid,baseRefName"
+    fields = "state,isDraft,mergeable,headRefOid,baseRefName,statusCheckRollup"
     rc, out = run(["gh", "pr", "view", str(pr), "--json", fields])
     if rc:
         raise GuardError(f"gh pr view {pr} failed: {out[:300]}")
@@ -135,15 +164,111 @@ def problems(record: dict[str, Any], files: Sequence[str], head: str, policy: Po
     return found
 
 
+def ci_problems(record: dict[str, Any]) -> list[str]:
+    """CI checks that concluded failed; pending, running or absent CI is not a problem."""
+    failed = []
+    for entry in record.get("statusCheckRollup") or []:
+        if entry.get("__typename") == "StatusContext" or "state" in entry:
+            outcome, name = (entry.get("state") or "").upper(), entry.get("context")
+            bad = outcome in {"FAILURE", "ERROR"}
+        else:
+            outcome, name = (entry.get("conclusion") or "").upper(), entry.get("name")
+            bad = outcome in FAILED_CI
+        if bad:
+            failed.append(f"CI check {name} concluded {outcome}")
+    return failed
+
+
+def _round_module() -> Any:
+    spec = importlib.util.spec_from_file_location("round_ledger", ROOT / "scripts" / "round.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _ledger_results(ledger: Path) -> list[dict[str, Any]]:
+    """Every result recorded in any round manifest under the ledger root."""
+    ledger_io = _round_module()
+    found = []
+    for manifest_path in sorted(ledger.glob("*/round.json")):
+        root = manifest_path.parent
+        try:
+            manifest = ledger_io.read(manifest_path)
+            for assignment in (manifest.get("assignments") or {}).values():
+                for relative in assignment.get("results") or []:
+                    found.append(ledger_io.read(ledger_io.inside(root, relative)))
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return found
+
+
+def result_gaps(result: dict[str, Any], gate: Sequence[str]) -> list[str]:
+    checks = result.get("checks") or []
+    gaps = [
+        f"check {' '.join(c.get('command') or [])!r} is {c.get('status')}"
+        for c in checks
+        if c.get("status") != "passed"
+    ]
+    if not checks:
+        gaps.append("no checks")
+    text = " ".join(" ".join(" ".join(c.get("command") or []) for c in checks).split())
+    return gaps + [f"missing {name}" for name in gate if name not in text]
+
+
+def ledger_problems(head: str, ledger: Path, gate: Sequence[str]) -> list[str]:
+    """A passing complete result at the exact head suffices, even if others at it did not pass."""
+    at_head = [r for r in _ledger_results(ledger) if r.get("head_sha") == head]
+    if not at_head:
+        return [f"no local-gate result recorded in {ledger} for head {head}"]
+    gaps = [result_gaps(result, gate) for result in at_head]
+    if any(not gap for gap in gaps):
+        return []
+    return [f"no passing complete local-gate result at {head}: " + "; ".join(g) for g in gaps if g]
+
+
+def records_only(files: Sequence[str], record_paths: Sequence[str]) -> bool:
+    return bool(files) and bool(record_paths) and all(
+        any(fnmatch.fnmatchcase(path, pattern) for pattern in record_paths) for path in files
+    )
+
+
+def reconcile_passes(head: str, ledger: Path, gate: Sequence[str]) -> bool:
+    """A stored reconcile result for exactly this head, in any round, with a complete gate."""
+    for path in sorted(ledger.glob(f"*/reconcile-{head[:12]}.json")):
+        try:
+            result = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(result, dict) and result.get("head_sha") == head:
+            if not result_gaps(result, gate):
+                return True
+    return False
+
+
 def guard(
-    pr: int, head: str, *, run: Run = _run, policy: Policy | None = None, dry_run: bool = False
+    pr: int,
+    head: str,
+    *,
+    run: Run = _run,
+    policy: Policy | None = None,
+    dry_run: bool = False,
+    ledger: Path | None = None,
 ) -> int:
     if not re.fullmatch(r"[0-9a-f]{40}", head):
         print("refusing: --head must be the full 40-character reviewed SHA", file=sys.stderr)
         return 2
     try:
         policy = policy or load_policy()
-        found = problems(view(pr, run), changed_files(pr, run), head, policy)
+        record, files = view(pr, run), changed_files(pr, run)
+        found = problems(record, files, head, policy) + ci_problems(record)
+        if policy.require_result:
+            ledger = ledger or LEDGER
+            if not (
+                records_only(files, policy.record_paths)
+                and reconcile_passes(head, ledger, policy.gate)
+            ):
+                found += ledger_problems(head, ledger, policy.gate)
     except GuardError as exc:
         print(f"refusing PR #{pr}: {exc}", file=sys.stderr)
         return 1

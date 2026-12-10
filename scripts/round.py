@@ -297,6 +297,22 @@ def close(repo, root, manifest, args):
     )
 
 
+def reconcile_result(root, args):
+    """Store passing local-gate evidence for a records-only reconcile head; no base equality.
+
+    scripts/merge_guard.py accepts it for a PR that changes only `[merge_guard] record_paths`.
+    """
+    require(FULL_SHA.fullmatch(args.head or ""), "--head must be a full commit SHA")
+    data = read(Path(args.result))
+    require(isinstance(data, dict), "Result must be a JSON object")
+    require(data.get("head_sha", args.head) == args.head, "Result head does not match --head")
+    checks = data.get("checks")
+    require(isinstance(checks, list) and checks, "Result needs gate checks")
+    require(all(isinstance(c, dict) for c in checks), "Each check must be an object")
+    require(all(c.get("status") == "passed" for c in checks), "Not all gate checks passed")
+    save(root / f"reconcile-{args.head[:12]}.json", dict(data, head_sha=args.head))
+
+
 def parser():
     command = argparse.ArgumentParser(description=__doc__)
     command.add_argument("--repo", type=Path, default=Path.cwd())
@@ -304,6 +320,12 @@ def parser():
     actions.add_parser(
         "check-handoff", help="Validate a handoff's shape without touching any round"
     ).add_argument("handoff", type=Path)
+    reconcile = actions.add_parser(
+        "reconcile-result", help="Store passing local-gate evidence for a reconcile PR head"
+    )
+    reconcile.add_argument("round")
+    reconcile.add_argument("--head", required=True)
+    reconcile.add_argument("--result", required=True)
     for name in ("init", "assign", "record", "resolve", "close", "status"):
         sub = actions.add_parser(name)
         sub.add_argument("round")
@@ -357,6 +379,10 @@ def main():
             )
             if args.action == "status":
                 print(json.dumps(manifest, indent=2))
+                return 0
+            if args.action == "reconcile-result":
+                reconcile_result(root, args)
+                print(f"{args.round}: {args.action} recorded")
                 return 0
             require(manifest["state"] == "open", "Round is closed")
             if args.action == "assign":

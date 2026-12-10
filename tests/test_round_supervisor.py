@@ -333,6 +333,57 @@ class StateTests(unittest.TestCase):
                 sup.preflight(allow_other=False)
             sup.preflight(allow_other=True)
 
+    def test_preflight_exempts_the_loop_manager_session(self):
+        env = {"HERDR_ENV": "1", "HERDR_PANE_ID": "me", "HERDR_WORKSPACE_ID": "w1"}
+        base = {"agent": "claude", "cwd": str(rs.ROOT), "pane_id": "p1", "agent_status": "working"}
+        managers = [
+            {**base, "name": rs.NAMES["manager"]},
+            {**base, "terminal_title_stripped": "/loop-manager round supervisor"},
+        ]
+        with mock.patch.dict(os.environ, env):
+            for manager in managers:
+                with self.subTest(manager):
+                    rs.Supervisor(CFG, (), FakeHerdr([manager])).preflight(allow_other=False)
+            other = {**base, "terminal_title_stripped": "refactor the parser"}
+            with self.assertRaises(SystemExit):
+                rs.Supervisor(CFG, (), FakeHerdr([other])).preflight(allow_other=False)
+
+    def test_configured_manager_names_are_exempt(self):
+        config = {"supervisor": {"manager_names": ["watcher"]}}
+        self.assertTrue(rs.is_manager({"name": "watcher"}, config, rs.NAMES))
+        self.assertFalse(rs.is_manager({"name": "builder"}, config, rs.NAMES))
+
+    def test_a_dead_carried_lane_is_reported_once_per_episode(self):
+        rows = {"value": []}
+
+        class Lanes:
+            @staticmethod
+            def status_rows(_root):
+                return rows["value"]
+
+            carried_lines = staticmethod(lambda text: [ln for ln in text.splitlines() if "live-" in ln])
+            _is_carried = staticmethod(lambda names, carried: any(n in c for n in names for c in carried))
+
+        (self.tmp / "HANDOFF.md").write_text("## Carried lanes\n- live-proj-serve: review site\n")
+        sup = rs.Supervisor(rs.with_overrides(CFG, ["fingerprint_s=0"]), (), FakeHerdr([]))
+        dead = {"label": "live-proj-serve", "lane": "serve", "state": "dead", "resume_cmd": "r"}
+        other = {"label": "live-proj-x", "lane": "x", "state": "dead"}  # dead, but not carried
+        issues = lambda: [n for n in rs.read_news() if n["kind"] == "issue"]  # noqa: E731
+        with mock.patch.object(rs, "_lanes_module", lambda: Lanes):
+            rows["value"] = [dead, other]
+            sup.check_dead_lanes(1.0)
+            sup.check_dead_lanes(2.0)
+            self.assertEqual([n["ref"] for n in issues()], ["live-proj-serve"])
+            rows["value"] = [{**dead, "state": "running"}]
+            sup.check_dead_lanes(3.0)
+            rows["value"] = [dead]
+            sup.check_dead_lanes(4.0)
+        self.assertEqual(len(issues()), 2)
+
+    def test_dead_lane_episodes(self):
+        self.assertEqual(rs.dead_lane_episodes({"a", "b"}, {"a"}), (["b"], {"a", "b"}))
+        self.assertEqual(rs.dead_lane_episodes(set(), {"a"}), ([], set()))
+
     def test_complete_requires_a_handoff_from_this_round(self):
         self.open_round(2_000_000_000.0)  # after any file written now
         (self.tmp / "HANDOFF.md").write_text("x")

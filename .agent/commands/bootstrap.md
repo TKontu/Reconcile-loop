@@ -21,7 +21,9 @@ Input: project repository and its architecture, README and backlog.
    missing policy decisions remain named setup gaps. Keep these rules in their project sources,
    not copied into this protocol or a second policy document.
 4. Preserve the project's README; add a short workflow pointer. Ensure `.agent-runs/` and HANDOFF.md
-   are ignored. Keep durable acceptance and decisions in tracked records or PRs.
+   are ignored, and the runtime files that local servers and runs leave in a worktree (`*.pid`,
+   `*.sock`; not `*.lock`, which would hide dependency lockfiles), so a lane cannot commit them.
+   Keep durable acceptance and decisions in tracked records or PRs.
 5. Make one small item executable: approved target references, outcome, boundaries, dependencies,
    acceptance and verification environment. Use [the item template](../../templates/item.md).
 6. Check referenced files/tools exist and the configured verification command actually works.

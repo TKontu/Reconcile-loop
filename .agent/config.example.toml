@@ -24,12 +24,17 @@ merge_authority = "designated reviewer/operator; executor never self-merges"
 # method = "squash"                       # merge (default), squash or rebase
 # operator_paths = ["docs/decisions/*"]   # default: [project] architecture and decisions
 #                                         # .agent/config.toml, .claude/* and the guard: always
+# require_result = true                   # a passing local-gate result at the reviewed head
+# gate = ["unittest"]                     # strings that result's check commands must contain
+# record_paths = ["docs/runs/*"]          # records-only PRs may pass on round.py reconcile-result
+# A CI check that concluded failed always refuses; pending or absent CI does not.
 
 # Optional: only read by scripts/round_supervisor.py (see .agent/supervisor.md).
 # [supervisor]
 # name = "my-repo"          # Herdr name slug; defaults to the checkout's directory name
 # permission_mode = "auto"   # unattended sessions cannot answer approval dialogs
 # lane_harnesses = ["codex", "claude", "opencode"]   # executor preference; next one on a limit
+# manager_names = ["loop-manager-my-repo"]           # sessions that never block `run`
 #
 # [supervisor.harness_commands]   # launch templates; {worktree}, {task}, {model} are filled in
 # codex = 'codex exec --approve-for-me -C {worktree} "{task}"'
