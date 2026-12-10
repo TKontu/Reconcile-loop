@@ -1,5 +1,6 @@
 """Optional merge guard: merge one reviewed PR only at its reviewed head, never operator-owned paths."""
 
+import dataclasses
 import importlib.util
 import json
 import sys
@@ -94,12 +95,16 @@ class GuardTests(unittest.TestCase):
 
 
 class CiTests(unittest.TestCase):
-    def test_a_failed_ci_check_refuses_and_pending_or_passed_does_not(self):
+    def test_failed_or_unfinished_ci_refuses_and_passed_or_absent_does_not(self):
         cases = {
             "failure": ([{"name": "test", "conclusion": "FAILURE"}], 1),
             "status error": ([{"__typename": "StatusContext", "context": "ci", "state": "ERROR"}], 1),
-            "pending": ([{"name": "test", "conclusion": None, "status": "IN_PROGRESS"}], 0),
-            "passed": ([{"name": "test", "conclusion": "SUCCESS"}], 0),
+            "in progress": ([{"name": "test", "conclusion": None, "status": "IN_PROGRESS"}], 1),
+            "queued": ([{"name": "test", "conclusion": "", "status": "QUEUED"}], 1),
+            "status pending": ([{"__typename": "StatusContext", "context": "ci", "state": "PENDING"}], 1),
+            "passed": ([{"name": "test", "conclusion": "SUCCESS", "status": "COMPLETED"}], 0),
+            "skipped": ([{"name": "test", "conclusion": "SKIPPED", "status": "COMPLETED"}], 0),
+            "status passed": ([{"__typename": "StatusContext", "context": "ci", "state": "SUCCESS"}], 0),
             "none": ([], 0),
         }
         for label, (rollup, rc) in cases.items():
@@ -107,6 +112,13 @@ class CiTests(unittest.TestCase):
                 gh = FakeGh(statusCheckRollup=rollup)
                 self.assertEqual(mg.guard(7, HEAD, run=gh, policy=POLICY), rc)
                 self.assertEqual(bool(gh.merges()), rc == 0)
+
+    def test_allow_pending_lets_unfinished_ci_through_but_never_a_failure(self):
+        lenient = dataclasses.replace(POLICY, allow_pending=True)
+        running = [{"name": "test", "conclusion": None, "status": "IN_PROGRESS"}]
+        self.assertEqual(mg.guard(7, HEAD, run=FakeGh(statusCheckRollup=running), policy=lenient), 0)
+        failed = [{"name": "test", "conclusion": "FAILURE", "status": "COMPLETED"}]
+        self.assertEqual(mg.guard(7, HEAD, run=FakeGh(statusCheckRollup=failed), policy=lenient), 1)
 
 
 class LedgerTests(unittest.TestCase):
@@ -211,7 +223,8 @@ class PolicyTests(unittest.TestCase):
 
     def test_an_unreadable_config_or_bad_method_fails_closed(self):
         for text in ("[project\n", '[merge_guard]\nmethod = "force"\n',
-                     '[merge_guard]\noperator_paths = "x"\n'):  # fmt: skip
+                     '[merge_guard]\noperator_paths = "x"\n',
+                     '[merge_guard]\nallow_pending = "yes"\n'):  # fmt: skip
             with self.subTest(text):
                 with self.assertRaises(mg.GuardError):
                     mg.load_policy(self.config(text))

@@ -27,7 +27,8 @@ merge_authority = "designated reviewer/operator; executor never self-merges"
 # require_result = true                   # a passing local-gate result at the reviewed head
 # gate = ["unittest"]                     # strings that result's check commands must contain
 # record_paths = ["docs/runs/*"]          # records-only PRs may pass on round.py reconcile-result
-# A CI check that concluded failed always refuses; pending or absent CI does not.
+# allow_pending = false                   # true: queued or running CI checks do not block
+# A failed CI check always refuses; so does an unfinished one unless allow_pending. No CI passes.
 
 # Optional: only read by scripts/round_supervisor.py (see .agent/supervisor.md).
 # [supervisor]

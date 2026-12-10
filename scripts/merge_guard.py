@@ -19,8 +19,10 @@ when that is unset, the `[project] architecture` and `decisions` records the con
 `[merge_guard] method` is `merge` (default), `squash` or `rebase`. A config that cannot be read
 or a malformed `[merge_guard]` refuses every merge.
 
-A CI check that concluded failed (failure, error, cancelled, timed out, action required) refuses;
-pending, in-progress or absent CI does not block.
+A CI check that concluded failed (failure, error, cancelled, timed out, action required) refuses,
+and so does one still queued, pending or in progress, since the reviewed head is not yet proven
+green; `[merge_guard] allow_pending = true` lets pending checks through. A PR with no CI at all
+is not blocked.
 
 Optional local-gate rule, `[merge_guard] require_result = true`: the round ledger (`.agent-runs/`,
 written by scripts/round.py) must hold a result for exactly the reviewed head whose checks all
@@ -49,7 +51,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ALWAYS = (".agent/config.toml", ".claude/*", "scripts/merge_guard.py")
 METHODS = ("merge", "squash", "rebase")
 LEDGER = ROOT / ".agent-runs"
-FAILED_CI = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"}
+FAILED_CI = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+PENDING_STATES = {"PENDING", "EXPECTED"}  # a commit status that has not reported yet
 Run = Callable[[Sequence[str]], tuple[int, str]]
 
 
@@ -63,6 +66,7 @@ class Policy:
     method: str
     operator_paths: tuple[str, ...]
     require_result: bool = False
+    allow_pending: bool = False
     gate: tuple[str, ...] = ()
     record_paths: tuple[str, ...] = ()
 
@@ -98,11 +102,15 @@ def load_policy(root: Path = ROOT) -> Policy:
     require_result = guard.get("require_result", False)
     if not isinstance(require_result, bool):
         raise GuardError("[merge_guard] require_result must be true or false")
+    allow_pending = guard.get("allow_pending", False)
+    if not isinstance(allow_pending, bool):
+        raise GuardError("[merge_guard] allow_pending must be true or false")
     return Policy(
         branch=str(project.get("default_branch", "main")),
         method=method,
         operator_paths=tuple(dict.fromkeys([*ALWAYS, *extra])),
         require_result=require_result,
+        allow_pending=allow_pending,
         gate=_patterns(guard, "gate"),
         record_paths=_patterns(guard, "record_paths"),
     )
@@ -164,19 +172,24 @@ def problems(record: dict[str, Any], files: Sequence[str], head: str, policy: Po
     return found
 
 
-def ci_problems(record: dict[str, Any]) -> list[str]:
-    """CI checks that concluded failed; pending, running or absent CI is not a problem."""
-    failed = []
+def ci_problems(record: dict[str, Any], allow_pending: bool = False) -> list[str]:
+    """CI checks that failed, or (unless ``allow_pending``) have not finished; no CI is no problem."""
+    found = []
     for entry in record.get("statusCheckRollup") or []:
         if entry.get("__typename") == "StatusContext" or "state" in entry:
             outcome, name = (entry.get("state") or "").upper(), entry.get("context")
-            bad = outcome in {"FAILURE", "ERROR"}
+            bad, pending = outcome in {"FAILURE", "ERROR"}, outcome in PENDING_STATES
         else:
             outcome, name = (entry.get("conclusion") or "").upper(), entry.get("name")
+            status = (entry.get("status") or "").upper()
             bad = outcome in FAILED_CI
+            pending = not outcome and status != "COMPLETED"
+            outcome = outcome or status or "PENDING"
         if bad:
-            failed.append(f"CI check {name} concluded {outcome}")
-    return failed
+            found.append(f"CI check {name} concluded {outcome}")
+        elif pending and not allow_pending:
+            found.append(f"CI check {name} is {outcome}; merge once it has passed")
+    return found
 
 
 def _round_module() -> Any:
@@ -261,7 +274,7 @@ def guard(
     try:
         policy = policy or load_policy()
         record, files = view(pr, run), changed_files(pr, run)
-        found = problems(record, files, head, policy) + ci_problems(record)
+        found = problems(record, files, head, policy) + ci_problems(record, policy.allow_pending)
         if policy.require_result:
             ledger = ledger or LEDGER
             if not (
