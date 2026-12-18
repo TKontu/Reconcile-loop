@@ -123,9 +123,7 @@ bare halt. When the breaker trips or a planner asks to halt, the next round's pr
 diagnosing preamble: reconcile the failed or empty rounds; classify the cause with evidence
 (`executor-limit`, `backlog-exhausted`, `blocked-on-operator`, `tool-broken`, `lanes-failing` or
 `other`); act on it (switch harness, re-rank or split items, repair a tool, turn a block into a
-precise owed item); then plan whatever that unlocks. Healthy carried lanes still running are
-normal work in flight, not `lanes-failing`: carry them and end with `continue --wake-on`, never
-duplicate them. Only when an external event alone can unblock
+precise owed item); then plan whatever that unlocks. Only when an external event alone can unblock
 every lane does the round end with `wait`, naming the cause and, if known, when it clears (ISO
 time; capped at `wait_max_s`). The stop controls are obeyed during a wait. A halt or wait without
 `--cause` is refused; a missing cause in a sentinel counts as `unspecified`. A wait whose `until`

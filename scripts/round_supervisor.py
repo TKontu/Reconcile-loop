@@ -140,9 +140,7 @@ decisions in HANDOFF.md.
     <item>: running | blocked on <one cause> | owner: planner|manager|operator | since round N
   The owner is the operator only for what the manager may not decide (outward-facing,
   irreversible or spending steps, answers only the operator has).
-- While waiting on CI or subagents, block in one bounded wait (for example `wait PID` in the
-  launching shell, or one wake-up timer for the expected end). Do not poll with sleep loops,
-  repeated status commands, or re-read logs and state you already inspected.
+- While waiting on CI or subagents, keep a background wake-up armed so the session resumes.
 - A blocked main path is not a halt. Choose lanes in this order and stop there: 1. remove the
   blocker (diagnose, fix, preempt a resource, decide as recommended); 2. prepare the next
   main-path steps offline; 3. other ready backlog items. Do not invent work to fill a round: if
@@ -178,9 +176,6 @@ fix that cause:
    executor-limit (usage limits, refused launches), backlog-exhausted (nothing plannable under
    the current priorities), blocked-on-operator (an owed decision or input), tool-broken (a script,
    gate or CI path fails), lanes-failing (lanes keep dying or returning nothing), or other.
-   Healthy carried lanes still running are normal work in flight, not `lanes-failing`: do not
-   duplicate or replace them; carry them and end with `--outcome continue --wake-on <their
-   runner.rc or result path>` so the next round starts when they finish.
 3. Act on it: switch harness, re-rank or split backlog items so something is plannable, plan a
    lane that repairs a broken tool, or turn a block into a precise owed item with a dashboard
    `open` note. Then plan and run whatever work that unlocks, as in a normal round.
@@ -214,8 +209,7 @@ def harness_rules(config: dict[str, Any]) -> str:
 SILENT_NUDGE = (
     "Supervisor: this session has been silent for {minutes} minutes and round {round} is not "
     "complete. Re-check every pending subagent, PR and CI state directly, act on what you find, "
-    "and use one bounded wait rather than a polling loop. If nothing is left, run handoff and "
-    "the complete command."
+    "arm a heartbeat. If nothing is left, run handoff and the complete command."
 )
 PROGRESS_NUDGE = (
     "Supervisor: no outward progress (main, PR heads, round manifests) for {minutes} minutes. "
@@ -232,7 +226,7 @@ DENIED_NUDGE = (
 class Config:
     poll_s: int = 60
     fingerprint_s: int = 300
-    silence_s: int = 45 * 60  # above one bounded wait turn
+    silence_s: int = 45 * 60  # above the 25-minute heartbeat
     no_progress_s: int = 3 * 3600
     nudge_gap_s: int = 45 * 60
     blocked_s: int = 30 * 60
