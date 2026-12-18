@@ -55,9 +55,7 @@ class PolicyTests(unittest.TestCase):
         done = {"outcome": "continue"}
         self.assertEqual(rs.decide(CFG, tracker(), obs(60, sentinel=done)).kind, "next")
         t = tracker()
-        self.assertEqual(
-            rs.decide(CFG, t, obs(60, sentinel=done, status="working")).kind, "wait"
-        )
+        self.assertEqual(rs.decide(CFG, t, obs(60, sentinel=done, status="working")).kind, "wait")
         late = obs(60 + CFG.settle_s, sentinel=done, status="working")
         self.assertEqual(rs.decide(CFG, t, late).kind, "next")
 
@@ -73,7 +71,8 @@ class PolicyTests(unittest.TestCase):
         s = {"outcome": "wait", "cause": "executor-limit", "until": T0 + 600, "reason": "limit"}
         action = rs.decide(CFG, tracker(), obs(1, sentinel=s))
         self.assertEqual(
-            (action.kind, action.cause, action.until), ("wait_requested", "executor-limit", T0 + 600)
+            (action.kind, action.cause, action.until),
+            ("wait_requested", "executor-limit", T0 + 600),
         )
 
     def test_silence_nudges_after_the_threshold_only(self):
@@ -207,9 +206,7 @@ class PolicyTests(unittest.TestCase):
             rs.with_overrides(CFG, ["nope=1"])
 
     def test_phase_shows_a_dead_supervisor_and_a_halt(self):
-        self.assertEqual(
-            rs.phase_of(halt=None, alive=False, stopping=False)[0], "SUPERVISOR DOWN"
-        )
+        self.assertEqual(rs.phase_of(halt=None, alive=False, stopping=False)[0], "SUPERVISOR DOWN")
         self.assertEqual(
             rs.phase_of(halt={"reason": "r"}, alive=False, stopping=False), ("HALTED", "r")
         )
@@ -267,7 +264,8 @@ class StateTests(unittest.TestCase):
         ok = lambda _c, _t: (0, "")  # noqa: E731
         self.assertEqual(rs.complete("wait", "limit", ok), 2)  # a wait needs a cause
         self.assertEqual(
-            rs.complete("wait", "limit", ok, cause="executor-limit", until="2030-01-01T08:00:00Z"), 0
+            rs.complete("wait", "limit", ok, cause="executor-limit", until="2030-01-01T08:00:00Z"),
+            0,
         )
         sentinel = rs.read_sentinel(7)
         self.assertEqual((sentinel["outcome"], sentinel["cause"]), ("wait", "executor-limit"))
@@ -362,8 +360,12 @@ class StateTests(unittest.TestCase):
             def status_rows(_root):
                 return rows["value"]
 
-            carried_lines = staticmethod(lambda text: [ln for ln in text.splitlines() if "live-" in ln])
-            _is_carried = staticmethod(lambda names, carried: any(n in c for n in names for c in carried))
+            carried_lines = staticmethod(
+                lambda text: [ln for ln in text.splitlines() if "live-" in ln]
+            )
+            _is_carried = staticmethod(
+                lambda names, carried: any(n in c for n in names for c in carried)
+            )
 
         (self.tmp / "HANDOFF.md").write_text("## Carried lanes\n- live-proj-serve: review site\n")
         sup = rs.Supervisor(rs.with_overrides(CFG, ["fingerprint_s=0"]), (), FakeHerdr([]))
@@ -417,17 +419,20 @@ class StateTests(unittest.TestCase):
         (self.tmp / "HANDOFF.md").write_text((ROOT / "templates/handoff.md").read_text())
         self.assertEqual(rs.complete("continue", ""), 1)
 
-
     # --- wake-on waits, rulings and the main path ---
 
     def test_main_path_line_is_parsed_and_malformed_ones_refused(self):
-        ok = rs.main_path("## Main path\n- Ship v2: blocked on CI runner down | owner: operator | since round 4\n")
+        ok = rs.main_path(
+            "## Main path\n- Ship v2: blocked on CI runner down | owner: operator | since round 4\n"
+        )
         self.assertEqual(
             ok, {"item": "Ship v2", "blocker": "CI runner down", "owner": "operator", "since": 4}
         )
         self.assertEqual(rs.main_path(HANDOFF_OK)["blocker"], "")
         self.assertIsNone(rs.main_path("x"))
-        self.assertIsNone(rs.main_path("## Main path\nShip v2: stuck | owner: planner | since round 3\n"))
+        self.assertIsNone(
+            rs.main_path("## Main path\nShip v2: stuck | owner: planner | since round 3\n")
+        )
         two = "## Main path\nA: running | owner: planner | since round 1\nB: running | owner: planner | since round 1\n"
         self.assertIsNone(rs.main_path(two))
 
@@ -439,7 +444,9 @@ class StateTests(unittest.TestCase):
         (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
         self.assertEqual(rs.complete("continue", "", ok, wake_after="2h"), 2)  # needs --wake-on
         self.assertEqual(rs.complete("halt", "r", ok, cause="c", wake_on="x.rc"), 2)
-        self.assertEqual(rs.complete("continue", "", ok, wake_on="lane/runner.rc", wake_after="2h"), 0)
+        self.assertEqual(
+            rs.complete("continue", "", ok, wake_on="lane/runner.rc", wake_after="2h"), 0
+        )
         sentinel = rs.read_sentinel(7)
         self.assertEqual(sentinel["wake_on"], "lane/runner.rc")
         self.assertAlmostEqual(sentinel["wake_until"] - sentinel["at"], 7200, delta=1)
@@ -492,7 +499,10 @@ class StateTests(unittest.TestCase):
             self.assertIsNone(rs.after_round(CFG, t, recycled=False, main_sha="a", waited=True))
         self.assertEqual(t.no_advance, 0)
         self.assertIsNotNone(
-            [rs.after_round(CFG, t, recycled=False, main_sha="a") for _ in range(CFG.max_no_advance)][-1]
+            [
+                rs.after_round(CFG, t, recycled=False, main_sha="a")
+                for _ in range(CFG.max_no_advance)
+            ][-1]
         )
 
     def test_a_wait_starts_the_next_round_on_its_path_and_survives_a_restart(self):
@@ -583,7 +593,11 @@ class RepoNameTests(unittest.TestCase):
         lane = Path(tmp.name) / ".agent-runs" / "lanes" / "sweep"
         lane.mkdir(parents=True)
         (lane / "runner.rc").write_text("0\n")
-        record = {"lane": "sweep", "label": rs.LANE_PREFIX + "sweep", "rc_file": str(lane / "runner.rc")}
+        record = {
+            "lane": "sweep",
+            "label": rs.LANE_PREFIX + "sweep",
+            "rc_file": str(lane / "runner.rc"),
+        }
         (lane / "lane.json").write_text(json.dumps(record))
         idle = {"name": rs.LANE_PREFIX + "sweep", "agent_status": "idle"}
         with mock.patch.object(rs, "ROOT", Path(tmp.name)):
@@ -637,8 +651,12 @@ class RepoNameTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cfg = {"supervisor": {"lane_harnesses": ["opencode"]}}
-        with mock.patch.object(rs, "STATE", Path(tmp.name)), mock.patch.object(rs, "CONFIG", cfg), \
-                mock.patch.object(rs.time, "sleep"), mock.patch.object(rs, "main_sha", lambda _r: "a"):
+        with (
+            mock.patch.object(rs, "STATE", Path(tmp.name)),
+            mock.patch.object(rs, "CONFIG", cfg),
+            mock.patch.object(rs.time, "sleep"),
+            mock.patch.object(rs, "main_sha", lambda _r: "a"),
+        ):
             rs.Supervisor(CFG, (), Recording([])).begin_round(1)
         self.assertIn("opencode", sent[0])
 
@@ -685,8 +703,9 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_up_opens_the_loop_tab_in_the_supervisors_workspace(self):
         calls, run = self.record()
-        with mock.patch.dict(os.environ, {"HERDR_WORKSPACE_ID": "w1D"}), mock.patch.object(
-            rs.time, "sleep", lambda _s: None
+        with (
+            mock.patch.dict(os.environ, {"HERDR_WORKSPACE_ID": "w1D"}),
+            mock.patch.object(rs.time, "sleep", lambda _s: None),
         ):
             rs.up([], rs.Herdr(run))
         create = next(c for c in calls if c[1:3] == ["tab", "create"])
@@ -724,6 +743,52 @@ class DashboardTests(unittest.TestCase):
         lines = rs.render(self.view([stage]), 80, 24, 0)
         self.assertIn("merge-round", lines[0])
         self.assertNotIn("merge-round", "".join(lines[1:]))
+
+
+class PlannerHarnessTests(unittest.TestCase):
+    def test_agy_planner_arguments(self):
+        args = rs.planner_arguments("agy", "sid", 4, model="gemini", effort="high")
+        self.assertIn("--mode", args)
+        self.assertIn("auto", args)
+        self.assertIn("--dangerously-skip-permissions", args)
+        self.assertIn("--model", args)
+        self.assertIn("gemini", args)
+        self.assertIn("--effort", args)
+        self.assertIn("high", args)
+        self.assertNotIn("--session-id", args)
+
+    def test_preflight_detects_working_agy_session(self):
+        other = {"agent": "agy", "cwd": str(rs.ROOT), "pane_id": "p1", "agent_status": "working"}
+        herdr = FakeHerdr([other])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(rs, "STATE", Path(tmp)),
+            mock.patch.dict(os.environ, {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1"}),
+        ):
+            with self.assertRaises(SystemExit):
+                rs.Supervisor(rs.Config(), (), herdr).preflight(allow_other=False)
+
+    def test_non_claude_observe_tracks_herdr_activity(self):
+        agent = {"name": rs.AGENT, "agent": "agy", "agent_status": "working", "state_change_seq": 3}
+        herdr = FakeHerdr([agent])
+        herdr.screen = lambda: "same output"  # type: ignore[method-assign]
+        sup = rs.Supervisor(rs.Config(), (), herdr, planner="agy")
+        sup.t.started = 10.0
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)):
+            self.assertEqual(sup.observe(20.0).activity, 20.0)
+            self.assertEqual(sup.observe(100.0).activity, 20.0)
+            agent["state_change_seq"] = 4
+            self.assertEqual(sup.observe(101.0).activity, 101.0)
+
+    def test_up_forwards_planner_options(self):
+        captured: list[list[str]] = []
+        with mock.patch.object(
+            rs, "up", side_effect=lambda extra: captured.append(list(extra)) or 0
+        ):
+            rc = rs.main(["up", "--planner", "agy", "--planner-effort", "high"])
+        self.assertEqual(rc, 0)
+        self.assertIn("--planner=agy", captured[0])
+        self.assertIn("--planner-effort=high", captured[0])
 
 
 if __name__ == "__main__":
