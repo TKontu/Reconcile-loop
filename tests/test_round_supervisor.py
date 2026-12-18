@@ -1,5 +1,6 @@
 """The optional round supervisor: completion, carry-safe recycling and the no-endless-wait bound."""
 
+import datetime
 import importlib.util
 import io
 import json
@@ -115,6 +116,110 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(t.nudges, 0)
         late = obs(CFG.silence_s + CFG.limit_max_s, activity=T0, limited=True)
         self.assertNotEqual(rs.decide(CFG, t, late).reason, "usage limit")
+
+    def test_a_limit_notice_is_told_apart_from_talk_about_limits(self):
+        agy_screen = (
+            "⚠ You've reached your Google AI Ultra quota limit. Resets Dec 24 at 3:59 PM.\n"
+            "Antigravity CLI  quota limit reached\n"
+            "  Wait until quota resets Dec 24 at 3:59 PM\n"
+        )
+        for notice in (
+            agy_screen,
+            "Third-party quota reached. Please switch to Gemini models. Resets in 151h8m42s.",
+            "5-hour third-party usage limit reached. Switch to Gemini models. Resets in 57m",
+            "Individual quota reached. Please upgrade your subscription.",
+            "You've hit your weekly limit · resets Dec 18, 2pm (UTC)",
+            "5-hour limit reached ∙ resets 3pm",
+            "You're out of extra usage",
+        ):
+            self.assertTrue(rs.limit_notice(notice, T0)[0], notice)
+        rules = rs.harness_rules({"supervisor": {"lane_harnesses": ["claude", "codex"]}})
+        self.assertIn("usage limit", rules)
+        prompt = rs.ROUND_PROMPT + rs.DIAGNOSE_PROMPT + rules
+        for talk in (prompt, "Approaching usage limit · resets at 3pm", "time limit reached"):
+            self.assertFalse(rs.limit_notice(talk, T0)[0], talk[:60])
+
+    def test_the_reset_time_is_read_from_the_notice(self):
+        def utc(*parts):
+            return datetime.datetime(*parts, tzinfo=datetime.UTC).timestamp()
+
+        now = utc(2026, 12, 18, 9, 0)
+        self.assertEqual(rs.parse_reset("Resets in 151h8m42s.", now), now + 151 * 3600 + 522)
+        self.assertEqual(rs.parse_reset("resets in 57m", now), now + 57 * 60)
+        claude = "You've hit your weekly limit · resets Dec 18, 2pm (UTC)"
+        self.assertEqual(rs.parse_reset(claude, now), utc(2026, 12, 18, 14, 0))
+        late = utc(2026, 12, 18, 22, 0)
+        self.assertEqual(rs.parse_reset("resets 3am (UTC)", late), utc(2026, 12, 19, 3, 0))
+        # a time that has just passed is today's, not tomorrow's
+        passed = utc(2026, 12, 18, 15, 4)
+        self.assertEqual(rs.parse_reset("resets 3pm (UTC)", passed), utc(2026, 12, 18, 15, 0))
+        new_year = utc(2026, 12, 30, 9, 0)
+        self.assertEqual(rs.parse_reset("resets Jan 2, 9am (UTC)", new_year), utc(2027, 1, 2, 9, 0))
+        local = datetime.datetime(2026, 12, 24, 15, 59).astimezone().timestamp()
+        self.assertEqual(rs.parse_reset("quota limit. Resets Dec 24 at 3:59 PM.", now), local)
+        self.assertEqual(rs.parse_reset("resets 1pm (UTC)\nResets in 2h", now), now + 7200)
+        auto = "Usage limit reached · set to continue automatically at 2pm (UTC)"
+        self.assertEqual(rs.parse_reset(auto, now), utc(2026, 12, 18, 14, 0))
+        self.assertIsNone(rs.parse_reset("Individual quota reached.", now))
+        self.assertIsNone(rs.parse_reset("resets Foo 31, 2pm", now))
+
+    def test_a_named_reset_is_waited_out_then_the_planner_is_asked_to_continue(self):
+        t = tracker()
+        until = T0 + 30 * 3600  # far beyond limit_max_s and the round cap
+        seen = obs(600, activity=T0, limited=True, limit_until=until)
+        self.assertEqual(rs.decide(CFG, t, seen).kind, "wait")
+        self.assertTrue(t.had_limit)
+        # "resets in 30h" ages on screen: reading it again later must not move the reset
+        aged = obs(29 * 3600, activity=T0, limited=True, limit_until=until + 29 * 3600)
+        action = rs.decide(CFG, t, aged)
+        self.assertEqual(action.kind, "wait")
+        self.assertTrue(action.reason.startswith("usage limit until "))
+        due = obs(30 * 3600 + CFG.limit_margin_s, activity=T0, limited=True, limit_until=until)
+        self.assertEqual(rs.decide(CFG, t, due).kind, "resume")
+        self.assertEqual((t.nudges, t.limit_probes, t.limited_since), (0, 1, None))
+        # the wait counts neither towards the round cap nor as time without progress
+        self.assertEqual(rs.decide(CFG, t, obs(30 * 3600 + CFG.limit_margin_s + 60)).kind, "wait")
+
+    def test_a_reset_that_passed_or_is_not_believable(self):
+        stale = obs(600, activity=T0, limited=True, limit_until=T0 - 3600)
+        self.assertEqual(rs.decide(CFG, tracker(), stale).kind, "resume")
+        far = T0 + 600 + CFG.limit_reset_max_s + 1
+        absurd = obs(600, activity=T0, limited=True, limit_until=far)
+        self.assertEqual(rs.decide(CFG, tracker(), absurd).reason, "usage limit")
+
+    def test_a_limit_without_a_reset_time_is_probed_a_bounded_number_of_times(self):
+        t, at = tracker(), 600
+        for _ in range(CFG.max_nudges):
+            waiting = rs.decide(CFG, t, obs(at, activity=T0, limited=True))
+            self.assertEqual((waiting.kind, waiting.reason), ("wait", "usage limit"))
+            at += CFG.limit_max_s
+            self.assertEqual(rs.decide(CFG, t, obs(at, activity=T0, limited=True)).kind, "resume")
+            t.last_nudge = T0 + at  # as step() does
+            at += 600
+        # the probes are spent: a stale notice no longer shields a silent session
+        spent = obs(at + CFG.silence_s, activity=T0, limited=True)
+        self.assertEqual(rs.decide(CFG, t, spent).kind, "nudge_silent")
+
+    def test_a_limit_that_clears_by_itself_is_not_counted_as_round_time(self):
+        t = tracker()
+        rs.decide(CFG, t, obs(600, activity=T0, limited=True))
+        self.assertEqual(rs.decide(CFG, t, obs(4200)).kind, "wait")
+        self.assertEqual((t.limited_total, t.limited_since), (3600, None))
+
+    def test_undelivered_nudges_recycle_for_their_own_reason(self):
+        t = tracker(undelivered=CFG.max_nudges)
+        action = rs.decide(CFG, t, obs(CFG.silence_s, activity=T0))
+        self.assertEqual(action.kind, "recycle")
+        self.assertIn("could not be delivered", action.reason)
+
+    def test_a_round_lost_to_a_usage_limit_does_not_trip_the_breaker(self):
+        t = tracker(main_at_start="a", recycles=1, no_advance=2)
+        self.assertIsNone(rs.after_round(CFG, t, recycled=True, main_sha="a", limited=True))
+        self.assertEqual((t.recycles, t.no_advance), (1, 2))
+        self.assertEqual(rs.after_round(CFG, t, recycled=True, main_sha="a").kind, "diagnose")
+        t = tracker(main_at_start="a", recycles=1, no_advance=2)
+        self.assertIsNone(rs.after_round(CFG, t, recycled=False, main_sha="b", limited=True))
+        self.assertEqual((t.recycles, t.no_advance), (0, 0))
 
     def test_breaker_asks_for_a_diagnosing_round_not_a_halt(self):
         t = tracker(main_at_start="a")
@@ -252,6 +357,63 @@ class StateTests(unittest.TestCase):
         with mock.patch.object(rs.time, "sleep"), mock.patch.object(rs, "main_sha", lambda _r: "a"):
             sup.begin_round(6)
         self.assertNotIn("DIAGNOSING ROUND", sent[1])
+
+    def quiet_supervisor(self, herdr):
+        """A supervisor in round 3 whose planner has written nothing since the round began."""
+        sup = rs.Supervisor(CFG, (), herdr)
+        sup.session = "s"
+        sup.refresh_progress = sup.check_dead_lanes = lambda _now: None
+        patcher = mock.patch.object(rs, "newest_activity", lambda _session, floor: floor)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sup
+
+    def test_a_nudge_that_is_not_delivered_does_not_spend_a_nudge(self):
+        class Deaf(FakeHerdr):
+            rc = 1
+
+            def prompt(self, text):
+                return self.rc, "a choice is open on the planner's screen"
+
+        herdr = Deaf([{"name": rs.AGENT, "agent_status": "idle"}])
+        sup = self.quiet_supervisor(herdr)
+        now = rs.time.time()
+        sup.t = rs.Tracker(round=3, started=now - CFG.silence_s - 60, last_progress=now)
+        self.assertTrue(sup.step())
+        self.assertEqual((sup.t.nudges, sup.t.undelivered), (0, 1))
+        self.assertIn("did not reach", rs.read_news()[-1]["text"])
+        herdr.rc, sup.t.last_nudge = 0, 0.0
+        self.assertTrue(sup.step())
+        self.assertEqual((sup.t.nudges, sup.t.undelivered), (1, 0))
+
+    def test_a_limit_is_waited_out_then_its_chooser_closed_and_the_planner_asked_on(self):
+        sent, pressed = [], []
+
+        class Limited(FakeHerdr):
+            def screen(self):
+                return "Antigravity CLI  quota limit reached\nThird-party quota. Resets in 2h0m0s."
+
+            def prompt(self, text):
+                sent.append(text)
+                return 0, ""
+
+            def keys(self, *keys):
+                pressed.append(keys)
+
+        sup = self.quiet_supervisor(Limited([{"name": rs.AGENT, "agent_status": "idle"}]))
+        now = rs.time.time()
+        sup.t = rs.Tracker(round=3, started=now - 600, last_progress=now)
+        self.assertTrue(sup.step())
+        self.assertAlmostEqual(sup.t.limit_until, now + 7200, delta=5)
+        self.assertEqual((sent, sup.t.nudges), ([], 0))
+        self.assertTrue(rs.read_news()[-1]["text"].startswith("Waiting on a usage limit until "))
+        sup.t.limit_until = now - CFG.limit_margin_s  # the reset time has come
+        with mock.patch.object(rs.time, "sleep"):
+            self.assertTrue(sup.step())
+        self.assertEqual(pressed, [("esc",)])
+        self.assertIn("Continue round 3", sent[0])
+        self.assertEqual((sup.t.nudges, sup.t.limit_probes), (0, 1))
+        self.assertGreaterEqual(sup.t.last_nudge, now)
 
     def test_a_wait_obeys_the_operator_stop(self):
         sup = rs.Supervisor(rs.with_overrides(CFG, ["poll_s=0"]), (), FakeHerdr([]))
