@@ -6,13 +6,15 @@ procedures and `scripts/round.py` never depend on it; delete the script and the 
 hand. The supervisor itself is a plain process with no LLM; the only model is the per-round
 orchestrator it starts.
 
-Requirements: a POSIX system, Python 3.11+, `herdr`, `claude` and an authenticated `gh`, with the
+Requirements: a POSIX system, Python 3.11+, `herdr`, a supported planner CLI (`claude`, `agy`,
+`codex`, or `opencode`) and an authenticated `gh`, with the
 project bootstrapped (`.agent/config.toml` present, `.agent-runs/` ignored). Commands run from a
 Herdr pane (`HERDR_ENV=1`) in the project root.
 
 ## How a round turns over
 
-1. The supervisor opens tab `round-planner-<repo>`, starts `claude --session-id <new uuid>` as Herdr
+1. The supervisor opens tab `round-planner-<repo>`, starts the configured planner (`claude` by
+   default, or `--planner agy|codex|opencode` / `[supervisor] planner`) as Herdr
    agent `round-planner-<repo>`, and submits the round prompt: takeoff, then one full round.
 2. The orchestrator's last action is `round_supervisor.py complete --outcome continue`. It refuses
    unless `HANDOFF.md` was written this round, passes `python3 scripts/round.py check-handoff` and
@@ -69,7 +71,7 @@ supervisor only reads its records for the dashboard.
 
 ```sh
 L=scripts/lanes.py
-python3 $L start sweep --cwd ../proj-lanes/sweep --cmd run_sweep.sh   # or --agent claude|codex
+python3 $L start sweep --cwd ../proj-lanes/sweep --cmd run_sweep.sh   # or --agent claude|codex|agy
                              # [--result out/lane-result.json]: done once written
 python3 $L status            # running, done, recorded, blocked, dead (with its resume command), unknown
 python3 $L recorded sweep --note "round 12, PR #40"
