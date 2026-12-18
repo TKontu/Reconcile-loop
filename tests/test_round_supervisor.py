@@ -597,6 +597,26 @@ class RepoNameTests(unittest.TestCase):
             self.assertIn(step, prompt)
         self.assertTrue(rs.LANES.is_file())
 
+    def test_round_prompt_forbids_polling_and_heartbeats(self):
+        prompt = rs.ROUND_PROMPT.format(round=1, script="s", lane_prefix=rs.LANE_PREFIX, lanes="L")
+        self.assertNotIn("heartbeat", prompt.lower())
+        self.assertNotIn("background wake-up armed", prompt.lower())
+        self.assertIn("one bounded wait", prompt.lower())
+        self.assertIn("wait PID", prompt)
+        self.assertIn("do not poll", prompt.lower())
+
+    def test_nudges_do_not_ask_for_heartbeats(self):
+        self.assertNotIn("heartbeat", rs.SILENT_NUDGE.lower())
+        self.assertNotIn("heartbeat", rs.PROGRESS_NUDGE.lower())
+        self.assertIn("bounded wait", rs.SILENT_NUDGE.lower())
+
+    def test_diagnose_prompt_treats_healthy_running_lanes_as_in_flight_work(self):
+        prompt = rs.DIAGNOSE_PROMPT
+        self.assertIn("healthy", prompt.lower())
+        self.assertIn("in flight", prompt.lower())
+        self.assertIn("not `lanes-failing`", prompt)
+        self.assertIn("--wake-on", prompt)
+
     def test_harness_rules_are_absent_without_the_key(self):
         self.assertEqual(rs.harness_rules({}), "")
         self.assertEqual(rs.harness_rules({"supervisor": {}}), "")
