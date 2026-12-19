@@ -338,9 +338,9 @@ def audit(
                 turn = row.get("payload")
                 if row.get("type") != "turn_context" or not isinstance(turn, dict):
                     continue
-                name, model = where.get(str(turn.get("cwd"))), str(turn.get("model") or "")
-                if name and model and model not in allowed:
-                    found[model, name] += 1
+                lane, model = where.get(str(turn.get("cwd"))), str(turn.get("model") or "")
+                if lane and model and model not in allowed:
+                    found[model, lane] += 1
     return sorted((model, name, count) for (model, name), count in found.items())
 
 
