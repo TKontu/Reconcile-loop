@@ -126,12 +126,21 @@ class LaunchTests(unittest.TestCase):
             ("codex", ["exec", "-mgpt-b", "x"]),
             ("codex", ["exec", "-c", "model=gpt-b", "x"]),
             ("codex", ["exec", "--profile", "other", "x"]),
+            ("codex", ["exec", "-pother", "x"]),
+            ("codex", ["exec", "-c", "profile=other", "x"]),
+            ("codex", ["exec", "-c", 'model = "gpt-b"', "x"]),
+            ("codex", ["exec", "-cmodel=gpt-b", "x"]),
+            ("codex", ["exec", "-c=model=gpt-b", "x"]),
+            ("codex", ["exec", "--config=model=gpt-b", "x"]),
             ("claude", ["-p", "--fallback-model", "fable", "x"]),
         ):
             with self.subTest(args=args), self.assertRaises(lm.ModelError):
                 lm.command(TABLE, harness, "increment", "", args)
         kept = ["exec", "-c", "model_reasoning_effort=high", "x"]
         self.assertEqual(lm.command(TABLE, "codex", "increment", "", kept)[-3:], kept[1:])
+
+    def test_run_works_without_any_flags(self):
+        self.assertEqual(lm.command(TABLE, "codex", "increment", "", [])[0], "codex")
 
     def test_run_leaves_the_task_text_alone(self):
         argv = lm.command(TABLE, "claude", "increment", "", ["-p", "--", "explain --model fable"])
@@ -147,6 +156,18 @@ class LauncherScriptTests(unittest.TestCase):
             "python3 scripts/loop_models.py run claude --role increment -- -p task",
             'claude -p --model "$MODEL" task',  # not knowable here; the audit sees what ran
             "claude --version",
+            'case "$1" in\n  codex) echo a;;\n  claude|agy) echo b;;\nesac',
+            'claude() { scripts/loop_models.py run claude -- "$@"; }',
+            "AGENTS=(claude codex)\necho ok",
+            "uv run python x.py --judge codex --n 3",
+            "uv run python x.py --agent claude",
+            "gq run -n codex -c cpu:8 -- codex exec -m gpt-a x",
+            "timeout 60 herdr agent start l --kind claude --pane p -- --model claude-opus-5-5",
+            "timeout 5 pgrep -f claude",
+            "bash post.sh <<'EOF'\ncodex reviews this\nEOF",
+            "cat <<'END-PROMPT'\ncodex reviews this\nEND-PROMPT",
+            "cat <<\\EOF > run.txt\ncodex reviews this\nEOF",
+            "echo $((1 << 2)); cat x 2>&1",
             "claude mcp list",
             "codex login status",
             "command -v claude",
@@ -186,6 +207,16 @@ class LauncherScriptTests(unittest.TestCase):
             "claude -p --model opus --fallback-model fable a",
             'out="$(claude -p task)"',
             "echo it's\nclaude -p task",
+            "exec claude",
+            "exec -a lane claude -p task",
+            "npx -y @openai/codex exec task",
+            "sudo -u dev env -u X A=1 claude -p task",
+            "cat <<E | bash\nclaude -p task\nE",
+            "cat > lane <<E\n#!/bin/bash\nclaude -p task\nE",
+            "cat > x.txt <<MISSING\nclaude -p task",
+            "case x in a) claude -p task;; esac",
+            "codex exec -c 'model = \"gpt-b\"' task",
+            "codex exec -cmodel=gpt-b task",
             'claude -p "$(cat $O/prompt.txt)" --verbose > $O/out.jsonl 2> $O/err.txt',
             'cat > $R/$3-launch.sh <<E\ncd $W\nexec claude -p "\\$P" --permission-mode auto\nE\n',
         ):
@@ -275,6 +306,17 @@ class LaneMemoryTests(unittest.TestCase):
                 seen = lm.seen_lanes(state, Path("/w"))
             self.assertEqual(seen, [Path("/w/a"), Path("/w/b"), Path("/w/c")])
             self.assertEqual(json.loads(state.read_text())["at"], 5.0)
+
+    def test_a_damaged_note_or_an_unreadable_path_never_stops_the_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "audit.json"
+            state.write_text(json.dumps({"lanes": [1, None, "/w/a"]}))
+            with mock.patch.object(lm, "lane_paths", return_value=[Path("/w/b")]):
+                lm.track_lanes(state, Path("/w"))
+            self.assertEqual(json.loads(state.read_text())["lanes"], ["/w/a", "/w/b"])
+            bad = UnicodeDecodeError("utf-8", b"\xe4", 0, 1, "bad")
+            with mock.patch.object(lm, "lane_paths", side_effect=bad):
+                lm.track_lanes(state, Path("/w"))
 
     def test_tracking_never_stops_the_loop(self):
         with (
