@@ -365,12 +365,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument("harness", choices=HARNESSES)
     run_p.add_argument("--role", choices=ROLES, default="increment")
     run_p.add_argument("--model", default="")
-    run_p.add_argument("args", nargs=argparse.REMAINDER, help="-- and the CLI's own arguments")
     check_p = sub.add_parser("check", help="check launcher scripts for unnamed or unlisted models")
     check_p.add_argument("script", type=Path, nargs="+")
     audit_p = sub.add_parser("audit", help="models lane worktrees really ran on, outside the table")
     audit_p.add_argument("--hours", type=float, default=24.0)
-    args = parser.parse_args(argv)
+    own = list(sys.argv[1:] if argv is None else argv)
+    cut = own.index("--") if "--" in own else len(own)  # what follows is for the CLI, unread
+    own, passed = own[:cut], own[cut + 1 :]
+    args = parser.parse_args(own)
+    if passed and args.action != "run":
+        parser.error("only `run` takes arguments after --")
     try:
         table = load_table()
         if args.action == "show":
@@ -379,8 +383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"{harness} {role}: {', '.join(names)}")
             return 0 if table else print("no [supervisor.models] table") or 1
         if args.action == "run":
-            rest = args.args[1:] if args.args[:1] == ["--"] else args.args
-            line = command(table, args.harness, args.role, args.model, rest)
+            line = command(table, args.harness, args.role, args.model, passed)
             os.execvp(line[0], line)
         if args.action == "check":
             bad = [f"{p}: {x}" for p in args.script for x in script_problems(p.read_text(), table)]

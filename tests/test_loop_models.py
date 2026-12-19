@@ -226,5 +226,31 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(found, [("gpt-b", "lane", 1)])
 
 
+class RunCliTests(unittest.TestCase):
+    def run_cli(self, *argv):
+        with (
+            mock.patch.object(lm, "load_table", lambda *_a: TABLE),
+            mock.patch.object(lm.os, "execvp", side_effect=SystemExit) as execvp,
+            self.assertRaises(SystemExit),
+        ):
+            lm.main(["run", *argv])
+        return execvp.call_args.args[1]
+
+    def test_the_documented_form_reads_the_role_and_passes_the_rest_on(self):
+        line = self.run_cli("claude", "--role", "watch", "--", "-p", "--", "do --model x")
+        self.assertEqual(line[:3], ["claude", "--model", TABLE["claude"]["watch"][0]])
+        self.assertEqual(line[-3:], ["-p", "--", "do --model x"])
+        self.assertNotIn("--role", line)
+
+    def test_cli_arguments_without_the_separator_are_an_error_not_passed_on(self):
+        with (
+            mock.patch.object(lm.os, "execvp") as execvp,
+            mock.patch("sys.stderr"),
+            self.assertRaises(SystemExit),
+        ):
+            lm.main(["run", "claude", "-p", "task"])
+        execvp.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
