@@ -121,19 +121,6 @@ def _load_loop_models() -> Any:
 loop_models = _load_loop_models()
 
 
-def take_model(extra: Sequence[str]) -> tuple[str, tuple[str, ...]]:
-    """A ``--model`` among the extra planner flags, and the other flags without it."""
-    model, rest, flags = "", [], iter(extra)
-    for flag in flags:
-        if flag in ("--model", "-m"):
-            model = next(flags, "")
-        elif flag.startswith("--model="):
-            model = flag.partition("=")[2]
-        else:
-            rest.append(flag)
-    return model, tuple(rest)
-
-
 def planner_arguments(
     kind: str,
     session: str,
@@ -275,30 +262,11 @@ Then continue with the normal round instructions below.
 """
 
 
-def model_rules(table: dict[str, dict[str, list[str]]]) -> list[str]:
-    """Round-prompt lines naming the models lanes and subagents may use; none without a table."""
-    if not table:
-        return []
-    lines = [
-        "- Models by role ([supervisor.models] in .agent/config.toml). Name one in every lane launch",
-        "  and in every Agent call whose agent type does not pin its own; the first is the default.",
-        "  increment: implementation, fixes and reviews. watch: CI polling, lookups, small chores.",
-        "  Start headless lanes with python3 scripts/loop_models.py run <harness> --role <role> --",
-        "  <flags>. No other model in a lane, subagent or script. If a decision needs the manager's",
-        "  consult model, post an open note that says so; do not start it yourself.",
-    ]
-    for harness, roles in table.items():
-        named = [f"{r}: {', '.join(roles[r])}" for r in ("increment", "watch") if roles.get(r)]
-        if named:
-            lines.append(f"  {harness} - {'; '.join(named)}")
-    return lines
-
-
 def harness_rules(config: dict[str, Any]) -> str:
     """Round-prompt rules for `[supervisor] models` and `lane_harnesses`; empty without either."""
     sup = config.get("supervisor", {})
     table = loop_models.parse_table(config)
-    lines = model_rules(table)
+    lines = loop_models.prompt_rules(table)
     order = [str(h) for h in sup.get("lane_harnesses") or []]
     if not order:
         return "\n".join(lines) + "\n" if lines else ""
@@ -783,8 +751,8 @@ class Supervisor:
         self.wait: dict[str, Any] | None = None  # set between a --wake-on round and the next
 
     def pin_model(self) -> None:
-        """Settle the planner's model before anything starts; the CLI's own default is never used."""
-        named, self.extra = take_model(self.extra)
+        """Settle the planner's model before anything starts; never the CLI's own default."""
+        named, self.extra = loop_models.take_model(self.extra)
         try:
             self.planner_model = loop_models.resolve(
                 loop_models.parse_table(CONFIG), self.planner, "planner", self.planner_model or named
@@ -857,7 +825,7 @@ class Supervisor:
             self.herdr.start(pane, self.session, round_no, self.extra)
         else:
             pinned = loop_models.launch_args(
-                loop_models.parse_table(CONFIG), self.planner, self.planner_model
+                loop_models.parse_table(CONFIG), self.planner, self.planner_model, "planner"
             )[2:]  # without the model flag, which planner_arguments adds
             self.herdr.start(
                 pane,
@@ -1715,7 +1683,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "run":
         cfg = with_overrides(cfg, args.set)
         if args.dry_run:
-            named = take_model((*args.claude_arg, *args.planner_arg))[0]
+            named = loop_models.take_model((*args.claude_arg, *args.planner_arg))[0]
             return dry_run(cfg, args.planner, args.planner_model or named)
         prompt = args.prompt_file.read_text() if args.prompt_file else ROUND_PROMPT
         Supervisor(

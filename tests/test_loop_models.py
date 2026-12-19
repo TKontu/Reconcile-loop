@@ -1,4 +1,4 @@
-"""The role/model table: nothing starts on an unnamed or unlisted model, and use is checked after."""
+"""The role/model table: no launch on an unnamed or unlisted model, and use is checked after."""
 
 import importlib.util
 import json
@@ -39,7 +39,11 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(lm.resolve(TABLE, "claude", "increment", "sonnet"), "claude-sonnet-5-5")
 
     def test_a_model_outside_the_role_is_refused(self):
-        for role, wanted in (("increment", "fable"), ("planner", "claude-fable-5-2"), ("planner", "sonnet")):
+        for role, wanted in (
+            ("increment", "fable"),
+            ("planner", "claude-fable-5-2"),
+            ("planner", "sonnet"),
+        ):
             with self.subTest(role=role, wanted=wanted), self.assertRaises(lm.ModelError):
                 lm.resolve(TABLE, "claude", role, wanted)
 
@@ -84,6 +88,24 @@ class LaunchTests(unittest.TestCase):
             ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
         )
         self.assertIn("Agent(fable-consult)", settings["permissions"]["deny"])
+
+    def test_a_planner_reaches_the_consult_model_only_through_its_agent(self):
+        args = lm.launch_args(TABLE, "claude", "claude-opus-5-5", "planner")
+        settings = json.loads(args[args.index("--settings") + 1])
+        self.assertIn(
+            "claude-fable-5-2", settings["availableModels"]
+        )  # or the agent would fall back
+        self.assertEqual(
+            settings["permissions"]["deny"],
+            ["Agent(model:fable)", "Agent(model:claude-fable-5-2*)"],
+        )
+
+    def test_planner_flags_check_and_pin_a_model_among_the_extra_flags(self):
+        model, flags = lm.planner_flags(TABLE, "claude", ["--verbose", "--model=opus"])
+        self.assertEqual((model, flags[:3]), ("claude-opus-5-5", ("--verbose", "--model", model)))
+        for extra in (["--model", "fable"], ["--model=sonnet"]):
+            with self.subTest(extra=extra), self.assertRaises(lm.ModelError):
+                lm.planner_flags(TABLE, "claude", extra)
 
     def test_run_places_the_model_after_a_subcommand(self):
         argv = lm.command(TABLE, "codex", "increment", "", ["exec", "-C", "w", "task"])
@@ -147,7 +169,8 @@ class AuditTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             "".join(
-                json.dumps({"type": "assistant", "timestamp": at, "message": {"id": i, "model": m}}) + "\n"
+                json.dumps({"type": "assistant", "timestamp": at, "message": {"id": i, "model": m}})
+                + "\n"
                 for at, i, m in rows
             )
         )
@@ -174,6 +197,18 @@ class AuditTests(unittest.TestCase):
         with mock.patch.object(lm, "_recent", return_value=True):
             found = lm.audit(TABLE, 0.0, root=Path("/w/main"), session="plan")
         self.assertEqual(found, [("claude-fable-5-2", "planner", 1)])
+
+    def test_a_planners_consult_agent_is_deliberate_a_lanes_is_not(self):
+        late = "2030-01-01T10:00:00.000Z"
+        for cwd, session in (("/w/main", "plan"), ("/w/lane", "x")):
+            self.claude(cwd, f"{session}/subagents/agent-1.jsonl", (late, "m1", "claude-fable-5-2"))
+            meta = lm.claude_logs(Path(cwd)) / session / "subagents/agent-1.meta.json"
+            meta.write_text(json.dumps({"agentType": "fable-consult"}))
+        with mock.patch.object(lm, "_recent", return_value=True):
+            found = lm.audit(
+                TABLE, 0.0, root=Path("/w/main"), session="plan", lanes=[Path("/w/lane")]
+            )
+        self.assertEqual(found, [("claude-fable-5-2", "lane", 1)])
 
     def test_codex_turns_are_read_by_working_directory(self):
         path = self.home / ".codex/sessions/2030/01/01/rollout.jsonl"

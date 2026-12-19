@@ -989,7 +989,8 @@ class RoleModelTests(unittest.TestCase):
             current = json.loads((Path(tmp) / "current.json").read_text())
         self.assertEqual(seen["model"], "claude-opus-5-5")
         allowed = json.loads(seen["extra"][seen["extra"].index("--settings") + 1])
-        self.assertNotIn("claude-fable-5-2", allowed["availableModels"])
+        self.assertIn("Agent(model:fable)", allowed["permissions"]["deny"])
+        self.assertIn("fable-consult agent", seen["prompt"])
         self.assertEqual(current["model"], "claude-opus-5-5")
         self.assertIn("increment: claude-opus-5-5, claude-sonnet-5-5", seen["prompt"])
 

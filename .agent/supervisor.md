@@ -207,21 +207,23 @@ therefore names a model at every launch, from one table in `.agent/config.toml`
 | `planner` | the round's orchestrator, every round including diagnosing ones |
 | `increment` | executor lanes, fixes, reviews |
 | `watch` | CI polling, lookups, small chores |
-| `consult` | one deliberate question by the operator or the loop manager; never launched by the loop |
+| `consult` | one deliberate question when the loop is badly stuck or a critical question is open; never a round, a lane, a review or anything scheduled |
 
 - **At launch.** `round_supervisor.py run` and `lanes.py start` refuse a harness, role or model the
   table does not list; without a table they refuse an unnamed model. A launcher script that starts
   an agent without a listed model is refused too. `scripts/loop_models.py run <harness> --role <role>
   -- <flags>` starts a headless CLI pinned to the role.
-- **Inside Claude sessions.** The supervisor, `lanes.py --agent claude` and `loop_models.py run claude`
-  pass `availableModels` and a denial of the `fable-consult` agent through `--settings`, so such a
-  session and its subagents cannot select the consult model. A hand-written `claude -p --model X`
+- **Inside Claude sessions.** `lanes.py --agent claude` and `loop_models.py run claude` pass
+  `availableModels` and a denial of the `fable-consult` agent through `--settings`, so a lane and its
+  subagents cannot select the consult model. The planner can start `fable-consult`, and nothing else
+  on that model: it is denied as an Agent parameter. A hand-written `claude -p --model X`
   does not get this; the tracked settings below still apply to it.
 - **Tracked `.claude/settings.json`.** Set `model` to the planner's model and deny
   `Agent(model:fable)` and `Agent(model:claude-fable*)`. This covers the manager's session and every
-  lane worktree. The `fable-consult` agent pins its own model, so it stays available to the manager.
+  lane worktree. The `fable-consult` agent pins its own model, so it stays available to the manager and the planner.
 - **After each round.** The supervisor reads the transcripts of the planner, its subagents and the
-  lane worktrees since the last check and posts one `issue` naming any model outside the table.
+  lane worktrees since the last check and posts one `issue` naming any model outside the table (the
+  planner's own `fable-consult` calls are not reported).
   `scripts/loop_models.py audit --hours 24` does the same by hand for lanes.
 
 Limits: codex, agy and opencode have no allow-list here, so a session of theirs could still switch

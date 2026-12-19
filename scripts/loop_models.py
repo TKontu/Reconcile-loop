@@ -9,13 +9,14 @@ launch. The table is ``[supervisor.models.<harness>]`` in .agent/config.toml:
     planner = "claude-opus-5-5"
     increment = ["claude-opus-5-5", "claude-sonnet-5-5"]   # the first is the default
     watch = ["claude-haiku-5-5", "claude-sonnet-5-5"]
-    consult = "claude-fable-5-2"                           # the manager's, never the loop's
+    consult = "claude-fable-5-2"                           # deliberate questions only
 
 With a table, a harness, role or model it does not list is refused. Without one, a launch must still
-name its model. Claude sessions also get ``availableModels`` through --settings, so neither the
-session nor its subagents can select another model. The other CLIs have no such limit here: for them
-the named model is the rule. ``audit`` reads what really ran (Claude and Codex transcripts; agy and
-opencode keep none this script reads).
+name its model. Claude sessions also get ``availableModels`` and denials through --settings: a lane
+and its subagents can select no other model, and a planner reaches the consult model only by
+starting the ``fable-consult`` agent, never as a model parameter. The other CLIs have no such limit
+here: for them the named model is the rule. ``audit`` reads what really ran (Claude and Codex
+transcripts; agy and opencode keep none this script reads).
 
     show | run HARNESS [--role ROLE] [--model M] -- ARGS... | check SCRIPT... | audit [--hours N]
 """
@@ -48,7 +49,7 @@ class ModelError(ValueError):
 
 
 def parse_table(config: dict[str, Any]) -> Table:
-    """The validated table; {} when the config has none. A wrong entry is an error, not a default."""
+    """The validated table; {} when the config has none. A wrong entry is an error."""
     raw = (config.get("supervisor") or {}).get("models") or {}
     table: Table = {}
     for harness, roles in raw.items():
@@ -60,14 +61,20 @@ def parse_table(config: dict[str, Any]) -> Table:
             names = [value] if isinstance(value, str) else value
             if role not in (*ROLES, CONSULT):
                 raise ModelError(f"{where}: unknown role {role!r}")
-            if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+            if (
+                not isinstance(names, list)
+                or not names
+                or not all(isinstance(n, str) and n for n in names)
+            ):
                 raise ModelError(f"{where} {role}: give a model id or a list of them")
             if harness == "claude" and not all(n.startswith("claude-") for n in names):
                 raise ModelError(f"{where} {role}: use full ids (claude-...), aliases move")
             table[harness][role] = names
         shared = set(table[harness].get(CONSULT, [])) & set(loop_models(table, harness))
         if shared:
-            raise ModelError(f"{where}: {', '.join(sorted(shared))} is the consult model; no loop role")
+            raise ModelError(
+                f"{where}: {', '.join(sorted(shared))} is the consult model; no loop role"
+            )
     return table
 
 
@@ -106,23 +113,30 @@ def resolve(table: Table, harness: str, role: str, wanted: str = "") -> str:
             f"[supervisor.models.{harness}] in .agent/config.toml"
         )
     if not allowed:
-        raise ModelError(f"no {role} model under [supervisor.models.{harness}] in .agent/config.toml")
+        raise ModelError(
+            f"no {role} model under [supervisor.models.{harness}] in .agent/config.toml"
+        )
     found = _match(harness, wanted, allowed) if wanted else allowed[0]
     if not found:
-        raise ModelError(f"{wanted} is not a {role} model for {harness}; allowed: {', '.join(allowed)}")
+        raise ModelError(
+            f"{wanted} is not a {role} model for {harness}; allowed: {', '.join(allowed)}"
+        )
     return found
 
 
-def launch_args(table: Table, harness: str, model: str) -> list[str]:
+def launch_args(table: Table, harness: str, model: str, role: str = "increment") -> list[str]:
     """The flags that pin a session to ``model`` (and Claude subagents to the loop's models)."""
     if harness != "claude":
         return ["--model" if harness == "agy" else "-m", model]
     args = ["--model", model]
     if allowed := loop_models(table, harness):
-        settings = {
-            "availableModels": allowed,
-            "permissions": {"deny": [f"Agent({CONSULT_AGENT})"]},
-        }
+        deny = [f"Agent({CONSULT_AGENT})"]
+        if role == "planner" and (consult := table[harness].get(CONSULT)):
+            allowed += consult  # else the consult agent would silently run on the planner's model
+            deny = [
+                f"Agent(model:{m})" for name in consult for m in (name.split("-")[1], f"{name}*")
+            ]
+        settings = {"availableModels": allowed, "permissions": {"deny": deny}}
         args += ["--settings", json.dumps(settings, separators=(",", ":"))]
     return args
 
@@ -133,9 +147,56 @@ def command(table: Table, harness: str, role: str, wanted: str, args: Sequence[s
     taken = {"--model", "--settings"} | (set() if harness == "claude" else {"-m"})
     if clash := [a for a in flags if a.split("=", 1)[0] in taken]:
         raise ModelError(f"{clash[0]}: give the model to `run --model`, before the --")
-    pinned = launch_args(table, harness, resolve(table, harness, role, wanted))
+    pinned = launch_args(table, harness, resolve(table, harness, role, wanted), role)
     sub = 1 if harness in ("codex", "opencode") and args and args[0] in ("exec", "run") else 0
     return [harness, *args[:sub], *pinned, *args[sub:]]
+
+
+def take_model(extra: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    """A ``--model`` among the extra planner flags, and the other flags without it."""
+    model, rest, flags = "", [], iter(extra)
+    for flag in flags:
+        if flag in ("--model", "-m"):
+            model = next(flags, "")
+        elif flag.startswith("--model="):
+            model = flag.partition("=")[2]
+        else:
+            rest.append(flag)
+    return model, tuple(rest)
+
+
+def planner_flags(table: Table, harness: str, extra: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    """The planner's model and its extra flags; a ``--model`` among them is checked and pinned."""
+    wanted, rest = take_model(extra)
+    model = resolve(table, harness, "planner", wanted)
+    return model, (*rest, *launch_args(table, harness, model, "planner"))
+
+
+def prompt_rules(table: Table, python: str = "python3") -> list[str]:
+    """Round-prompt lines naming the models lanes and subagents may use; none without a table."""
+    if not table:
+        return []
+    lines = [
+        "- Models by role ([supervisor.models] in .agent/config.toml). Name one in every lane",
+        "  launch and in every Agent call whose agent type does not pin its own; the first is the",
+        "  default.",
+        "  increment: implementation, fixes and reviews. watch: CI polling, lookups, small chores.",
+        f"  Start headless lanes with {python} scripts/loop_models.py run <harness> --role <role>",
+        "  -- <flags>. No other model in a lane, subagent or script.",
+    ]
+    if table.get("claude", {}).get(CONSULT):
+        lines += [
+            "  The fable-consult agent is for one bounded question, never scheduled and never for",
+            "  planning, reviews or audits: only when a normal diagnosis has failed and the loop",
+            "  is badly stuck, or for an epistemic or critical open question that affects much of",
+            "  the project downstream. Record which case and why in one line. If its limit is",
+            "  out, use the default model instead of waiting.",
+        ]
+    for harness, roles in table.items():
+        named = [f"{r}: {', '.join(roles[r])}" for r in ("increment", "watch") if roles.get(r)]
+        if named:
+            lines.append(f"  {harness} - {'; '.join(named)}")
+    return lines
 
 
 _LAUNCH = re.compile(
@@ -143,7 +204,9 @@ _LAUNCH = re.compile(
     r"(?:\w+=\S*\s+)*(?:[\w./~-]*/)?(claude|codex|agy|opencode)\s+(.*)$"
 )
 _SESSION = {
-    "claude": re.compile(r"(?:^|\s)(?:-p|--print|-r|--resume|-c|--continue|--session-id)(?:[\s=]|$)"),
+    "claude": re.compile(
+        r"(?:^|\s)(?:-p|--print|-r|--resume|-c|--continue|--session-id)(?:[\s=]|$)"
+    ),
     "codex": re.compile(r"(?:^|\s)exec(?:\s|$)"),
     "agy": re.compile(r"(?:^|\s)(?:-p|--print|--prompt|-i|--prompt-interactive)(?:[\s=]|$)"),
     "opencode": re.compile(r"^run(?:\s|$)"),
@@ -165,8 +228,14 @@ def script_problems(text: str, table: Table) -> list[str]:
         named = re.search(rf"(?:^|\s){flag}(?:\s+|=)[\"']?([^\s\"']+)", rest)
         if not named:
             problems.append(f"names no model: {' '.join(line.split())[:100]}")
-        elif "$" not in named[1] and table and not _match(harness, named[1], loop_models(table, harness)):
-            problems.append(f"{named[1]} is not a loop model for {harness}: {' '.join(line.split())[:80]}")
+        elif (
+            "$" not in named[1]
+            and table
+            and not _match(harness, named[1], loop_models(table, harness))
+        ):
+            problems.append(
+                f"{named[1]} is not a loop model for {harness}: {' '.join(line.split())[:80]}"
+            )
     return problems
 
 
@@ -214,8 +283,19 @@ def _claude_use(path: Path, since: float) -> Counter[str]:
     return used
 
 
+def _is_consult(path: Path) -> bool:
+    """True for the transcript of a ``fable-consult`` subagent, by the type recorded beside it."""
+    try:
+        meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(meta, dict) and meta.get("agentType") == CONSULT_AGENT
+
+
 def _listed(model: str, allowed: Iterable[str]) -> bool:
-    return any(model == name or re.fullmatch(re.escape(name) + r"-\d{8}", model) for name in allowed)
+    return any(
+        model == name or re.fullmatch(re.escape(name) + r"-\d{8}", model) for name in allowed
+    )
 
 
 def audit(
@@ -229,19 +309,26 @@ def audit(
     """``(model, where, replies)`` for loop sessions that ran on a model no loop role lists.
 
     ``lanes`` are lane worktrees. In the main checkout only the planner's ``session`` and its
-    subagents are read: the operator's and the manager's own sessions are theirs to choose.
+    subagents are read: the operator's and the manager's own sessions are theirs to choose. The
+    planner's ``fable-consult`` agents are deliberate, so the consult model is not reported there.
     """
     where = {str(path): path.name for path in lanes}
-    files = [(f, name) for cwd, name in where.items() for f in claude_logs(Path(cwd)).rglob("*.jsonl")]
+    files = [
+        (f, name) for cwd, name in where.items() for f in claude_logs(Path(cwd)).rglob("*.jsonl")
+    ]
     if root is not None and session:
         own = claude_logs(root)
-        files += [(f, "planner") for f in [own / f"{session}.jsonl", *(own / session).rglob("*.jsonl")]]
+        files += [
+            (f, "planner") for f in [own / f"{session}.jsonl", *(own / session).rglob("*.jsonl")]
+        ]
     found: Counter[tuple[str, str]] = Counter()
     if allowed := loop_models(table, "claude"):
+        consult = table["claude"].get(CONSULT, [])
         for path, name in files:
             if _recent(path, since):
+                extra = consult if name == "planner" and _is_consult(path) else []
                 for model, count in _claude_use(path, since).items():
-                    if not _listed(model, allowed):
+                    if not _listed(model, [*allowed, *extra]):
                         found[model, name] += count
     if allowed := loop_models(table, "codex"):
         for path in (Path.home() / ".codex" / "sessions").rglob("*.jsonl"):
@@ -260,7 +347,11 @@ def audit(
 def lane_paths(root: Path) -> list[Path]:
     """Every registered worktree of the repository except the main checkout."""
     done = subprocess.run(
-        ["git", "worktree", "list", "--porcelain"], cwd=root, capture_output=True, text=True, timeout=60
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     paths = [Path(ln[9:]) for ln in done.stdout.splitlines() if ln.startswith("worktree ")]
     return [path for path in paths if path != root]
