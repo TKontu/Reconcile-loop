@@ -108,6 +108,32 @@ PERMISSION_ARGS = (
 PLANNER_KINDS = ("claude", "codex", "opencode", "agy")
 
 
+def _load_loop_models() -> Any:
+    """scripts/loop_models.py, beside this file: the role/model table and its checks."""
+    path = Path(__file__).resolve().with_name("loop_models.py")
+    spec = importlib.util.spec_from_file_location("loop_models", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+loop_models = _load_loop_models()
+
+
+def take_model(extra: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    """A ``--model`` among the extra planner flags, and the other flags without it."""
+    model, rest, flags = "", [], iter(extra)
+    for flag in flags:
+        if flag in ("--model", "-m"):
+            model = next(flags, "")
+        elif flag.startswith("--model="):
+            model = flag.partition("=")[2]
+        else:
+            rest.append(flag)
+    return model, tuple(rest)
+
+
 def planner_arguments(
     kind: str,
     session: str,
@@ -182,9 +208,10 @@ decisions in HANDOFF.md.
   agent is not a finished lane). Record it if it is not recorded yet, then mark it with
   python3 {lanes} recorded <lane> --note "<round, PR>". Lanes still running stay carried.
 - Live or long work runs only as Herdr lanes, started with
-  python3 {lanes} start <lane> --cwd <lane worktree> (--cmd <script> | --agent <kind>), which
-  names the agent and tab {lane_prefix}<lane> in this workspace, refuses duplicates and records
-  pid, log and exit code; never create a Herdr workspace. Never wait for a lane to finish: carry
+  python3 {lanes} start <lane> --cwd <lane worktree> (--cmd <script> | --agent <kind>
+  [--role increment|watch] [--model <model>]), which names the agent and tab
+  {lane_prefix}<lane> in this workspace, refuses duplicates and records pid, log and exit code;
+  never create a Herdr workspace. Never wait for a lane to finish: carry
   it in HANDOFF.md and end the round. Never relaunch, duplicate or take over a carried lane; each
   continues across rounds until it completes. A dead lane is resumed with the command status prints.
   Stop a carried lane, and record its resume step, only when a ruling names it or gives another
@@ -248,14 +275,35 @@ Then continue with the normal round instructions below.
 """
 
 
+def model_rules(table: dict[str, dict[str, list[str]]]) -> list[str]:
+    """Round-prompt lines naming the models lanes and subagents may use; none without a table."""
+    if not table:
+        return []
+    lines = [
+        "- Models by role ([supervisor.models] in .agent/config.toml). Name one in every lane launch",
+        "  and in every Agent call whose agent type does not pin its own; the first is the default.",
+        "  increment: implementation, fixes and reviews. watch: CI polling, lookups, small chores.",
+        "  Start headless lanes with python3 scripts/loop_models.py run <harness> --role <role> --",
+        "  <flags>. No other model in a lane, subagent or script. If a decision needs the manager's",
+        "  consult model, post an open note that says so; do not start it yourself.",
+    ]
+    for harness, roles in table.items():
+        named = [f"{r}: {', '.join(roles[r])}" for r in ("increment", "watch") if roles.get(r)]
+        if named:
+            lines.append(f"  {harness} - {'; '.join(named)}")
+    return lines
+
+
 def harness_rules(config: dict[str, Any]) -> str:
-    """Round-prompt rules for `[supervisor] lane_harnesses`; empty when the key is absent."""
+    """Round-prompt rules for `[supervisor] models` and `lane_harnesses`; empty without either."""
     sup = config.get("supervisor", {})
+    table = loop_models.parse_table(config)
+    lines = model_rules(table)
     order = [str(h) for h in sup.get("lane_harnesses") or []]
     if not order:
-        return ""
+        return "\n".join(lines) + "\n" if lines else ""
     commands = sup.get("harness_commands", {})
-    lines = [
+    lines += [
         "- Executor harnesses, in order of preference: " + ", ".join(order) + ".",
         "  Start each executor lane with the first available one. When a harness hits a usage limit",
         "  or its launch is refused, start the lane with the next one; never wait or halt over it.",
@@ -264,7 +312,8 @@ def harness_rules(config: dict[str, Any]) -> str:
     ]
     for name in order:
         if commands.get(name):
-            lines.append(f"  {name}: {commands[name]}")
+            default = (table.get(name, {}).get("increment") or ["{model}"])[0]
+            lines.append(f"  {name}: {commands[name].replace('{model}', default)}")
     return "\n".join(lines) + "\n"
 
 
@@ -733,6 +782,37 @@ class Supervisor:
         self.lanes_at = 0.0
         self.wait: dict[str, Any] | None = None  # set between a --wake-on round and the next
 
+    def pin_model(self) -> None:
+        """Settle the planner's model before anything starts; the CLI's own default is never used."""
+        named, self.extra = take_model(self.extra)
+        try:
+            self.planner_model = loop_models.resolve(
+                loop_models.parse_table(CONFIG), self.planner, "planner", self.planner_model or named
+            )
+        except loop_models.ModelError as exc:
+            sys.exit(f"refusing: {exc}")
+
+    def audit_models(self, now: float) -> None:
+        """After a round: one dashboard issue when a loop session ran on a model no role lists.
+
+        Covers the time since the previous audit, so lanes that ran between two rounds count too.
+        """
+        path = STATE / "models_audit.json"
+        since = float((_load(path) or {}).get("at") or self.t.started)
+        try:
+            table = loop_models.parse_table(CONFIG)
+            found = loop_models.audit(
+                table, since, lanes=loop_models.lane_paths(ROOT), root=ROOT, session=self.session
+            )
+        except Exception as exc:  # noqa: BLE001 - a check after the fact must not stop the loop
+            log(f"model audit failed: {exc!r}")
+            return
+        _dump(path, {"at": now})
+        if found:
+            detail = ", ".join(f"{model} x{count} in {where}" for model, where, count in found)
+            log(f"round {self.t.round}: models outside the table: {detail}")
+            news("issue", f"Models outside the table: {detail}"[:NOTE_MAX], "models")
+
     def preflight(self, *, allow_other: bool) -> None:
         if os.environ.get("HERDR_ENV") != "1":
             sys.exit("refusing: not inside a Herdr pane")
@@ -763,7 +843,7 @@ class Supervisor:
         _dump(
             STATE / "current.json",
             {"round": round_no, "session": self.session, "tab": self.tab, "started": now,
-             "main_at_start": sha, "planner": self.planner},
+             "main_at_start": sha, "planner": self.planner, "model": self.planner_model},
         )  # fmt: skip
         keep = dataclasses.asdict(self.t)
         keep.update(
@@ -776,11 +856,14 @@ class Supervisor:
         if self.planner == "claude" and not self.planner_model and not self.planner_effort:
             self.herdr.start(pane, self.session, round_no, self.extra)
         else:
+            pinned = loop_models.launch_args(
+                loop_models.parse_table(CONFIG), self.planner, self.planner_model
+            )[2:]  # without the model flag, which planner_arguments adds
             self.herdr.start(
                 pane,
                 self.session,
                 round_no,
-                self.extra,
+                (*self.extra, *pinned),
                 planner=self.planner,
                 model=self.planner_model,
                 effort=self.planner_effort,
@@ -1011,6 +1094,7 @@ class Supervisor:
             sentinel = read_sentinel(self.t.round) if action.kind != "recycle" else None
             wake = wait_of(sentinel, now) if sentinel and sentinel.get("wake_on") else None
             self.end_session()
+            self.audit_models(now)
             sha = main_sha(self.herdr.run)
             breaker = after_round(
                 self.cfg, self.t, recycled=action.kind == "recycle", main_sha=sha,
@@ -1038,6 +1122,7 @@ class Supervisor:
         return True
 
     def run(self, *, allow_other: bool) -> None:
+        self.pin_model()
         self.preflight(allow_other=allow_other)
         STATE.mkdir(parents=True, exist_ok=True)
         with (STATE / "lock").open("w") as lock:
@@ -1538,8 +1623,16 @@ def status() -> int:
     return 0
 
 
-def dry_run(cfg: Config) -> int:
+def dry_run(cfg: Config, planner: str = "", model: str = "") -> int:
     """Show the policy and the read-only preconditions; start and change nothing."""
+    planner = planner or str(CONFIG.get("supervisor", {}).get("planner", "claude"))
+    model = model or str(CONFIG.get("supervisor", {}).get("planner_model", ""))
+    try:
+        model = loop_models.resolve(loop_models.parse_table(CONFIG), planner, "planner", model)
+        print(f"planner={planner} model={model}")
+    except loop_models.ModelError as exc:
+        print(f"planner={planner} REFUSED: {exc}")
+        return 1
     print(f"root={ROOT}\nstate={STATE}\ntranscripts={PROJECT_LOGS} exists={PROJECT_LOGS.is_dir()}")
     print(f"config={dataclasses.asdict(cfg)}")
     print(f"claude args={PERMISSION_ARGS}")
@@ -1622,7 +1715,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "run":
         cfg = with_overrides(cfg, args.set)
         if args.dry_run:
-            return dry_run(cfg)
+            named = take_model((*args.claude_arg, *args.planner_arg))[0]
+            return dry_run(cfg, args.planner, args.planner_model or named)
         prompt = args.prompt_file.read_text() if args.prompt_file else ROUND_PROMPT
         Supervisor(
             cfg,

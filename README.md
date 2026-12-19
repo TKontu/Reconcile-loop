@@ -58,8 +58,9 @@ and [pr-verdict](.agent/commands/pr-verdict.md) gives an advisory review of one 
 [`scripts/merge_guard.py`](scripts/merge_guard.py) merges one reviewed PR only at its reviewed head
 and leaves operator-owned paths to the operator; deny raw `gh pr merge` in your agent settings to
 make it the only merge path for a planner with delegated merge authority. Claude Code also
-gets three subagents (review-lens, ci-watcher, quick-fixer). Their Codex skills read the same files
-under `.claude/agents/`, so copy that folder for Codex too.
+gets three subagents (review-lens, ci-watcher, quick-fixer), whose Codex skills read the same files
+under `.claude/agents/`, so copy that folder for Codex too, and `fable-consult`, a deliberate
+one-question consultation that nothing in the workflow starts.
 
 ## Run rounds unattended (optional)
 
@@ -70,7 +71,9 @@ starts the next. A watchdog nudges or replaces a stuck round, turns repeated fai
 `/loop-manager` (`$loop-manager` in Codex) watches it from another session.
 [`scripts/lanes.py`](.agent/supervisor.md#live-work) starts long work in lanes that outlive a
 round, reports which have finished or died, and releases finished lanes' tabs and worktrees by rule.
-Nothing else depends on either; leave them out to keep driving rounds by hand.
+[`scripts/loop_models.py`](.agent/supervisor.md#models) holds one table of models per role: the
+supervisor and the lanes refuse to start on a model it does not list, or on none.
+Nothing else depends on these three; leave them out to keep driving rounds by hand.
 
 ## Reference
 

@@ -1,0 +1,195 @@
+"""The role/model table: nothing starts on an unnamed or unlisted model, and use is checked after."""
+
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("loop_models", ROOT / "scripts" / "loop_models.py")
+lm = importlib.util.module_from_spec(_spec)
+sys.modules["loop_models"] = lm
+_spec.loader.exec_module(lm)
+
+CONFIG = {
+    "supervisor": {
+        "models": {
+            "claude": {
+                "planner": "claude-opus-5-5",
+                "increment": ["claude-opus-5-5", "claude-sonnet-5-5"],
+                "watch": ["claude-haiku-5-5", "claude-sonnet-5-5"],
+                "consult": "claude-fable-5-2",
+            },
+            "codex": {"planner": "gpt-a", "increment": "gpt-a"},
+        }
+    }
+}
+TABLE = lm.parse_table(CONFIG)
+
+
+class ResolveTests(unittest.TestCase):
+    def test_the_first_model_of_a_role_is_its_default(self):
+        self.assertEqual(lm.resolve(TABLE, "claude", "planner"), "claude-opus-5-5")
+        self.assertEqual(lm.resolve(TABLE, "claude", "watch"), "claude-haiku-5-5")
+
+    def test_a_claude_alias_becomes_the_listed_id(self):
+        self.assertEqual(lm.resolve(TABLE, "claude", "increment", "sonnet"), "claude-sonnet-5-5")
+
+    def test_a_model_outside_the_role_is_refused(self):
+        for role, wanted in (("increment", "fable"), ("planner", "claude-fable-5-2"), ("planner", "sonnet")):
+            with self.subTest(role=role, wanted=wanted), self.assertRaises(lm.ModelError):
+                lm.resolve(TABLE, "claude", role, wanted)
+
+    def test_a_harness_or_role_without_an_entry_is_refused(self):
+        for harness, role in (("agy", "planner"), ("codex", "watch")):
+            with self.subTest(harness=harness), self.assertRaises(lm.ModelError):
+                lm.resolve(TABLE, harness, role, "some-model")
+
+    def test_without_a_table_a_model_must_still_be_named(self):
+        self.assertEqual(lm.resolve({}, "claude", "planner", "opus"), "opus")
+        with self.assertRaisesRegex(lm.ModelError, "name"):
+            lm.resolve({}, "claude", "planner")
+
+    def test_a_bad_table_is_refused(self):
+        bad = (
+            {"claude": {"planner": "opus"}},  # an alias moves; the table names ids
+            {"claude": {"planner": ""}},
+            {"claude": {"planer": "claude-opus-5-5"}},
+            {"clod": {"planner": "claude-opus-5-5"}},
+            {"claude": {"increment": "claude-fable-5-2", "consult": "claude-fable-5-2"}},
+        )
+        for models in bad:
+            with self.subTest(models=models), self.assertRaises(lm.ModelError):
+                lm.parse_table({"supervisor": {"models": models}})
+
+    def test_an_unreadable_config_is_refused_not_read_as_no_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(lm.load_table(Path(tmp)), {})
+            (Path(tmp) / ".agent").mkdir()
+            (Path(tmp) / ".agent/config.toml").write_text("[supervisor\n")
+            with self.assertRaises(lm.ModelError):
+                lm.load_table(Path(tmp))
+
+
+class LaunchTests(unittest.TestCase):
+    def test_claude_sessions_cannot_reach_the_consult_model(self):
+        args = lm.launch_args(TABLE, "claude", "claude-opus-5-5")
+        self.assertEqual(args[:2], ["--model", "claude-opus-5-5"])
+        settings = json.loads(args[args.index("--settings") + 1])
+        self.assertEqual(
+            settings["availableModels"],
+            ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        )
+        self.assertIn("Agent(fable-consult)", settings["permissions"]["deny"])
+
+    def test_run_places_the_model_after_a_subcommand(self):
+        argv = lm.command(TABLE, "codex", "increment", "", ["exec", "-C", "w", "task"])
+        self.assertEqual(argv, ["codex", "exec", "-m", "gpt-a", "-C", "w", "task"])
+        argv = lm.command(TABLE, "claude", "increment", "sonnet", ["-p", "task"])
+        self.assertEqual(argv[:3], ["claude", "--model", "claude-sonnet-5-5"])
+        self.assertEqual(argv[-2:], ["-p", "task"])
+
+    def test_run_refuses_a_second_model_or_settings_flag(self):
+        for extra in (["--model", "fable"], ["--model=fable"], ["--settings", "{}"]):
+            with self.subTest(extra=extra), self.assertRaises(lm.ModelError):
+                lm.command(TABLE, "claude", "increment", "", [*extra, "-p", "x"])
+        with self.assertRaises(lm.ModelError):
+            lm.command(TABLE, "codex", "increment", "", ["exec", "-m", "other", "x"])
+
+    def test_run_leaves_the_task_text_alone(self):
+        argv = lm.command(TABLE, "claude", "increment", "", ["-p", "--", "explain --model fable"])
+        self.assertEqual(argv[-1], "explain --model fable")
+
+
+class LauncherScriptTests(unittest.TestCase):
+    def test_launches_that_name_a_listed_model_pass(self):
+        for line in (
+            'claude -p --model claude-opus-5-5 "task"',
+            "claude -p \\\n  --model sonnet \\\n  task",
+            'codex exec -m gpt-a "task"',
+            "python3 scripts/loop_models.py run claude --role increment -- -p task",
+            'claude -p --model "$MODEL" task',  # not knowable here; the audit sees what ran
+            "claude --version",
+            "# claude -p task",
+            "echo hello",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(lm.script_problems(line, TABLE), [])
+
+    def test_unnamed_or_unlisted_launches_are_reported(self):
+        for line in (
+            'claude -p "task"',
+            "cd x && claude -p task",
+            "FOO=1 claude -p --model fable task",
+            "gq run -c cpu:8 -- claude -p task",
+            "timeout 60 codex exec task",
+            "agy -p task",
+            "opencode run task",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(len(lm.script_problems(line, TABLE)), 1)
+
+
+class AuditTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        patcher = mock.patch.object(lm.Path, "home", return_value=self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def claude(self, cwd, name, *rows):
+        path = lm.claude_logs(Path(cwd)) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "".join(
+                json.dumps({"type": "assistant", "timestamp": at, "message": {"id": i, "model": m}}) + "\n"
+                for at, i, m in rows
+            )
+        )
+
+    def test_unlisted_models_are_counted_once_per_reply_since_the_start(self):
+        late, early = "2030-01-01T10:00:00.000Z", "2030-01-01T08:00:00.000Z"
+        since = 1893488400.0  # 2030-01-01T09:00:00Z
+        self.claude(
+            "/w/lane_1", "a.jsonl",
+            (early, "m0", "claude-fable-5-2"),
+            (late, "m1", "claude-fable-5-2"), (late, "m1", "claude-fable-5-2"),
+            (late, "m2", "claude-opus-5-5"), (late, "m3", "<synthetic>"),
+            (late, "m4", "claude-haiku-5-5-20300101"),
+        )  # fmt: skip
+        with mock.patch.object(lm, "_recent", return_value=True):
+            found = lm.audit(TABLE, since, lanes=[Path("/w/lane_1")])
+        self.assertEqual(found, [("claude-fable-5-2", "lane_1", 1)])
+
+    def test_only_the_planners_own_session_is_read_in_the_main_checkout(self):
+        late = "2030-01-01T10:00:00.000Z"
+        self.claude("/w/main", "manager.jsonl", (late, "m1", "claude-fable-5-2"))
+        self.claude("/w/main", "plan.jsonl", (late, "m2", "claude-opus-5-5"))
+        self.claude("/w/main", "plan/subagents/agent-1.jsonl", (late, "m3", "claude-fable-5-2"))
+        with mock.patch.object(lm, "_recent", return_value=True):
+            found = lm.audit(TABLE, 0.0, root=Path("/w/main"), session="plan")
+        self.assertEqual(found, [("claude-fable-5-2", "planner", 1)])
+
+    def test_codex_turns_are_read_by_working_directory(self):
+        path = self.home / ".codex/sessions/2030/01/01/rollout.jsonl"
+        path.parent.mkdir(parents=True)
+        rows = [("/w/lane", "gpt-b"), ("/w/lane", "gpt-a"), ("/elsewhere", "gpt-b")]
+        path.write_text(
+            "".join(
+                json.dumps({"type": "turn_context", "timestamp": "2030-01-01T10:00:00Z",
+                            "payload": {"cwd": c, "model": m}}) + "\n"
+                for c, m in rows
+            )
+        )  # fmt: skip
+        with mock.patch.object(lm, "_recent", return_value=True):
+            found = lm.audit(TABLE, 0.0, lanes=[Path("/w/lane")])
+        self.assertEqual(found, [("gpt-b", "lane", 1)])
+
+
+if __name__ == "__main__":
+    unittest.main()

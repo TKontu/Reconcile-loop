@@ -917,6 +917,117 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("merge-round", "".join(lines[1:]))
 
 
+MODELS = {
+    "supervisor": {
+        "models": {
+            "claude": {
+                "planner": "claude-opus-5-5",
+                "increment": ["claude-opus-5-5", "claude-sonnet-5-5"],
+                "consult": "claude-fable-5-2",
+            },
+            "agy": {"planner": "claude-opus-5-5-high"},
+        }
+    }
+}
+
+
+class RoleModelTests(unittest.TestCase):
+    def supervisor(self, config, extra=(), **kw):
+        with mock.patch.object(rs, "CONFIG", config):
+            sup = rs.Supervisor(CFG, extra, FakeHerdr([]), **kw)
+            sup.pin_model()
+        return sup
+
+    def test_the_planner_runs_on_the_tables_model(self):
+        self.assertEqual(self.supervisor(MODELS).planner_model, "claude-opus-5-5")
+        sup = self.supervisor(MODELS, planner="agy")
+        self.assertEqual(sup.planner_model, "claude-opus-5-5-high")
+
+    def test_a_planner_without_a_named_model_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "name the model"):
+            self.supervisor({})
+        self.assertEqual(self.supervisor({}, planner_model="opus").planner_model, "opus")
+
+    def test_a_planner_model_outside_the_table_is_refused_however_it_is_given(self):
+        for kw in (
+            {"planner_model": "claude-fable-5-2"},
+            {"extra": ("--model", "fable")},
+            {"extra": ("--model=fable",)},
+            {"planner": "codex"},
+        ):
+            with self.subTest(kw=kw), self.assertRaises(SystemExit):
+                self.supervisor(MODELS, **kw)
+
+    def test_a_model_among_the_extra_flags_is_taken_over_not_passed_twice(self):
+        sup = self.supervisor(MODELS, extra=("--model=opus", "--verbose"))
+        self.assertEqual((sup.planner_model, sup.extra), ("claude-opus-5-5", ("--verbose",)))
+
+    def test_begin_round_starts_the_planner_pinned(self):
+        seen = {}
+
+        class Recording(FakeHerdr):
+            def new_tab(self):
+                return "t", "p"
+
+            def start(self, pane, session, round_no, extra, **kw):
+                seen.update(kw, extra=list(extra))
+
+            def prompt(self, text):
+                seen["prompt"] = text
+                return 0, ""
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(rs, "STATE", Path(tmp)),
+            mock.patch.object(rs, "CONFIG", MODELS),
+            mock.patch.object(rs.time, "sleep"),
+            mock.patch.object(rs, "main_sha", lambda _r: "a"),
+        ):
+            sup = rs.Supervisor(CFG, (), Recording([]))
+            sup.pin_model()
+            sup.begin_round(1)
+            current = json.loads((Path(tmp) / "current.json").read_text())
+        self.assertEqual(seen["model"], "claude-opus-5-5")
+        allowed = json.loads(seen["extra"][seen["extra"].index("--settings") + 1])
+        self.assertNotIn("claude-fable-5-2", allowed["availableModels"])
+        self.assertEqual(current["model"], "claude-opus-5-5")
+        self.assertIn("increment: claude-opus-5-5, claude-sonnet-5-5", seen["prompt"])
+
+    def test_launch_templates_get_the_increment_model(self):
+        cfg = {
+            "supervisor": {
+                **MODELS["supervisor"],
+                "lane_harnesses": ["claude"],
+                "harness_commands": {"claude": 'claude -p --model {model} "{task}"'},
+            }
+        }
+        self.assertIn("--model claude-opus-5-5 ", rs.harness_rules(cfg))
+
+    def test_the_round_audit_reports_an_unlisted_model_once(self):
+        sup = self.supervisor(MODELS)
+        sup.session = "s"
+        seen = []
+
+        def fake(_table, since, **kw):
+            seen.append((since, kw["session"]))
+            return [("claude-fable-5-2", "planner", 7)] if len(seen) == 1 else []
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(rs, "STATE", Path(tmp)),
+            mock.patch.object(rs, "CONFIG", MODELS),
+            mock.patch.object(rs.loop_models, "audit", fake),
+            mock.patch.object(rs.loop_models, "lane_paths", lambda _r: []),
+        ):
+            sup.t.started = 5.0
+            sup.audit_models(100.0)
+            sup.audit_models(200.0)
+            issues = [e for e in rs.read_news() if e["kind"] == "issue"]
+        self.assertEqual([s for s, _ in seen], [5.0, 100.0])  # the wait between rounds is covered
+        self.assertEqual(len(issues), 1)
+        self.assertIn("claude-fable-5-2", issues[0]["text"])
+
+
 class PlannerHarnessTests(unittest.TestCase):
     def test_agy_planner_arguments(self):
         args = rs.planner_arguments("agy", "sid", 4, model="gemini", effort="high")
