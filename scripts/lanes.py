@@ -302,7 +302,10 @@ def start(
             agent_args = models.launch_args(table, agent, model)
         elif cmd is not None:
             if problems := models.script_problems(cmd.read_text(errors="replace"), table):
-                raise LaneError(f"{cmd}: {'; '.join(problems)}. Use scripts/loop_models.py run")
+                raise LaneError(
+                    f"{cmd}: {'; '.join(problems)}. Once no shell runs it, start the "
+                    "agent there with scripts/loop_models.py run, then start the lane again"
+                )
     except models.ModelError as exc:
         raise LaneError(str(exc)) from exc
     if herdr:

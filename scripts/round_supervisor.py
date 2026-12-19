@@ -770,7 +770,7 @@ class Supervisor:
         try:
             table = loop_models.parse_table(CONFIG)
             found = loop_models.audit(
-                table, since, lanes=loop_models.lane_paths(ROOT), root=ROOT, session=self.session
+                table, since, lanes=loop_models.seen_lanes(path, ROOT), root=ROOT, session=self.session
             )
         except Exception as exc:  # noqa: BLE001 - a check after the fact must not stop the loop
             log(f"model audit failed: {exc!r}")
@@ -905,6 +905,7 @@ class Supervisor:
         if now - self.fp_at < self.cfg.fingerprint_s:
             return
         self.fp_at = now
+        loop_models.track_lanes(STATE / "models_audit.json", ROOT)  # before a cleanup removes them
         new = fingerprint(self.herdr.run)
         if new is None:
             return

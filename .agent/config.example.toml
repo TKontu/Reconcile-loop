@@ -64,3 +64,6 @@ merge_authority = "designated reviewer/operator; executor never self-merges"
 # [supervisor.models.codex]
 # planner = "gpt-6.2-astra"
 # increment = "gpt-6.2-astra"
+#
+# [supervisor.models.opencode]      # every harness in lane_harnesses needs an increment model
+# increment = "provider/model-id"

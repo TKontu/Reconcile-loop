@@ -121,6 +121,18 @@ class LaunchTests(unittest.TestCase):
         with self.assertRaises(lm.ModelError):
             lm.command(TABLE, "codex", "increment", "", ["exec", "-m", "other", "x"])
 
+    def test_run_refuses_other_ways_to_name_a_model(self):
+        for harness, args in (
+            ("codex", ["exec", "-mgpt-b", "x"]),
+            ("codex", ["exec", "-c", "model=gpt-b", "x"]),
+            ("codex", ["exec", "--profile", "other", "x"]),
+            ("claude", ["-p", "--fallback-model", "fable", "x"]),
+        ):
+            with self.subTest(args=args), self.assertRaises(lm.ModelError):
+                lm.command(TABLE, harness, "increment", "", args)
+        kept = ["exec", "-c", "model_reasoning_effort=high", "x"]
+        self.assertEqual(lm.command(TABLE, "codex", "increment", "", kept)[-3:], kept[1:])
+
     def test_run_leaves_the_task_text_alone(self):
         argv = lm.command(TABLE, "claude", "increment", "", ["-p", "--", "explain --model fable"])
         self.assertEqual(argv[-1], "explain --model fable")
@@ -135,8 +147,18 @@ class LauncherScriptTests(unittest.TestCase):
             "python3 scripts/loop_models.py run claude --role increment -- -p task",
             'claude -p --model "$MODEL" task',  # not knowable here; the audit sees what ran
             "claude --version",
+            "claude mcp list",
+            "codex login status",
+            "command -v claude",
             "# claude -p task",
             "echo hello",
+            'echo "then claude -p x"',
+            "codex exec -mgpt-a task",
+            "codex exec -c model=gpt-a task",
+            "claude -p $(cat task.md) --model opus 2>&1 | tee log",
+            'claude "${args[@]}"',
+            "cat > run.txt <<'EOF'\nclaude -p don't\nEOF\necho ok",
+            "gq run -c cpu:8 -- uv run python scripts/loop_models.py run claude -- -p task",
         ):
             with self.subTest(line=line):
                 self.assertEqual(lm.script_problems(line, TABLE), [])
@@ -150,6 +172,22 @@ class LauncherScriptTests(unittest.TestCase):
             "timeout 60 codex exec task",
             "agy -p task",
             "opencode run task",
+            'claude --permission-mode auto "task"',
+            'codex "task"',
+            'codex e "task"',
+            "codex review",
+            'bash -lc "claude -p task"',
+            "if ! claude -p task; then echo no; fi",
+            "setsid -f nohup claude -p task",
+            "nice -n 5 uv run claude -p task",
+            "timeout -k 5 60 claude -p task",
+            "claude -p --model opus a; claude -p b",
+            'claude -p "explain --model opus"',
+            "claude -p --model opus --fallback-model fable a",
+            'out="$(claude -p task)"',
+            "echo it's\nclaude -p task",
+            'claude -p "$(cat $O/prompt.txt)" --verbose > $O/out.jsonl 2> $O/err.txt',
+            'cat > $R/$3-launch.sh <<E\ncd $W\nexec claude -p "\\$P" --permission-mode auto\nE\n',
         ):
             with self.subTest(line=line):
                 self.assertEqual(len(lm.script_problems(line, TABLE)), 1)
@@ -224,6 +262,33 @@ class AuditTests(unittest.TestCase):
         with mock.patch.object(lm, "_recent", return_value=True):
             found = lm.audit(TABLE, 0.0, lanes=[Path("/w/lane")])
         self.assertEqual(found, [("gpt-b", "lane", 1)])
+
+
+class LaneMemoryTests(unittest.TestCase):
+    def test_a_lane_removed_before_the_audit_is_still_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "audit.json"
+            state.write_text(json.dumps({"at": 5.0}))
+            with mock.patch.object(lm, "lane_paths", return_value=[Path("/w/a"), Path("/w/b")]):
+                lm.track_lanes(state, Path("/w"))
+            with mock.patch.object(lm, "lane_paths", return_value=[Path("/w/b"), Path("/w/c")]):
+                seen = lm.seen_lanes(state, Path("/w"))
+            self.assertEqual(seen, [Path("/w/a"), Path("/w/b"), Path("/w/c")])
+            self.assertEqual(json.loads(state.read_text())["at"], 5.0)
+
+    def test_tracking_never_stops_the_loop(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                lm, "lane_paths", side_effect=lm.subprocess.TimeoutExpired("git", 60)
+            ),
+        ):
+            lm.track_lanes(Path(tmp) / "audit.json", Path("/w"))
+
+    def test_the_main_checkout_is_never_a_lane_even_from_a_linked_worktree(self):
+        out = "worktree /w/main\nHEAD a\n\nworktree /w/sup\nHEAD a\n\nworktree /w/lane\nHEAD a\n"
+        with mock.patch.object(lm.subprocess, "run", return_value=mock.Mock(stdout=out)):
+            self.assertEqual(lm.lane_paths(Path("/w/sup")), [Path("/w/lane")])
 
 
 class RunCliTests(unittest.TestCase):

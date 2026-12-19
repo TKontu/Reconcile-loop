@@ -141,11 +141,32 @@ def launch_args(table: Table, harness: str, model: str, role: str = "increment")
     return args
 
 
+def _own_flags(args: Sequence[str]) -> list[str]:
+    return list(args[: args.index("--")] if "--" in args else args)
+
+
+def _named(harness: str, args: Sequence[str]) -> list[tuple[str, str]]:
+    """``(flag, model)`` for every way these CLI arguments name a model."""
+    flags, found = _own_flags(args), []
+    for flag, following in zip(flags, [*flags[1:], ""], strict=True):
+        key, _, value = flag.partition("=")
+        if key in ("--model", "--fallback-model"):
+            found.append((key, value or following))
+        elif harness != "claude" and flag.startswith("-m"):
+            found.append(("-m", flag[2:].lstrip("=") or following))
+        elif harness == "codex" and (flag in ("-c", "--config") or key == "--config"):
+            setting, _, model = (value or following).partition("=")
+            if setting == "model":
+                found.append((f"{key} model", model.strip("\"'")))
+    return found
+
+
 def command(table: Table, harness: str, role: str, wanted: str, args: Sequence[str]) -> list[str]:
     """The full command line for ``run``; the caller may not name a model or settings again."""
-    flags = list(args[: args.index("--")] if "--" in args else args)
-    taken = {"--model", "--settings"} | (set() if harness == "claude" else {"-m"})
-    if clash := [a for a in flags if a.split("=", 1)[0] in taken]:
+    taken = {"--settings", "--profile"} | ({"-p"} if harness == "codex" else set())
+    clash = [flag for flag, _ in _named(harness, args)]
+    clash += [a for a in _own_flags(args) if a.split("=", 1)[0] in taken]
+    if clash:
         raise ModelError(f"{clash[0]}: give the model to `run --model`, before the --")
     pinned = launch_args(table, harness, resolve(table, harness, role, wanted), role)
     sub = 1 if harness in ("codex", "opencode") and args and args[0] in ("exec", "run") else 0
@@ -199,44 +220,101 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
     return lines
 
 
-_LAUNCH = re.compile(
-    r"(?:^|[;&|(`]|\s--\s|\b(?:exec|then|do|else|env|nohup|time|timeout\s+\S+)\s)\s*"
-    r"(?:\w+=\S*\s+)*(?:[\w./~-]*/)?(claude|codex|agy|opencode)\s+(.*)$"
+_PIECE = re.compile(
+    r"(?P<one>'[^'\n]*'|'[^']*')|(?P<two>\"(?:\\.|[^\"\\])*\")|(?P<sub>\$\([^()]*\))|(?P<esc>\\.)"
+    r"|(?P<gap>[ \t\r]+|\d*[<>]+&\d*-?)|(?P<file>\d*(?:>>?|<{1,3})(?!\()|&>>?)"
+    r"|(?P<end>[;&|()`\n]+|(?<!\S)\#[^\n]*)|(?P<raw>[^\s;&|()`'\"\\$<>\d]+|.)",
+    re.S,
 )
-_SESSION = {
-    "claude": re.compile(
-        r"(?:^|\s)(?:-p|--print|-r|--resume|-c|--continue|--session-id)(?:[\s=]|$)"
-    ),
-    "codex": re.compile(r"(?:^|\s)exec(?:\s|$)"),
-    "agy": re.compile(r"(?:^|\s)(?:-p|--print|--prompt|-i|--prompt-interactive)(?:[\s=]|$)"),
-    "opencode": re.compile(r"^run(?:\s|$)"),
+_HEREDOC = re.compile(
+    r"^([^\n]*(?<!<)<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\2[^\n]*\n)(.*?)^\t*\3$", re.S | re.M
+)
+_KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time", "exec"}
+_KEYWORDS |= {"command", "nohup", "setsid", "-f"}
+_WRAPPERS = {"env", "nice", "ionice", "stdbuf", "timeout", "sudo", "xargs", "flock", "uv", "gq"}
+_SHELLS = {"bash", "sh", "zsh", "dash"}
+_NO_SESSION = {"--version", "-V", "-v", "--help", "-h", "help", "mcp", "login", "logout", "auth"}
+_NO_SESSION |= {
+    "update",
+    "upgrade",
+    "doctor",
+    "config",
+    "plugin",
+    "models",
+    "completion",
+    "features",
 }
+_MANY = re.compile(r"\$[@*]|\$\{[^}]*\[[@*]\]|^\$(?!\()")  # may hold flags, unlike "$TASK"
+
+
+def _commands(text: str) -> tuple[list[list[tuple[str, str]]], list[str]]:
+    """A shell text's commands as ``(unquoted, written)`` words, and its ``$(...)`` contents."""
+    commands: list[list[tuple[str, str]]] = [[]]
+    text = text.replace("\\\n", " ")
+    inner = [  # a generated script, or one fed to a shell; other here-documents are data
+        doc[4] for doc in _HEREDOC.finditer(text) if re.search(r"\.sh\b|\b(?:ba|z|da)?sh\b", doc[1])
+    ]
+    plain = written = ""
+    target = False  # the next word is a redirection's file, not an argument
+    for piece in _PIECE.finditer(_HEREDOC.sub(r"\1", text) + "\n"):
+        kind, raw = piece.lastgroup, piece[0]
+        if kind in ("gap", "file", "end"):
+            if written:
+                if not target:
+                    commands[-1].append((plain, written))
+                target = False
+            plain = written = ""
+            target = kind == "file" or (target and kind == "gap")
+            if kind == "end":
+                commands.append([])
+            continue
+        if kind in ("two", "sub"):
+            inner += re.findall(r"\$\(([^()]*)\)", raw)
+        written += raw
+        if kind in ("one", "two"):
+            raw = raw[1:-1]
+        plain += raw[1:] if kind == "esc" else raw
+    return [words for words in commands if words], inner
 
 
 def script_problems(text: str, table: Table) -> list[str]:
-    """Lines of a lane's launcher that start an agent on no model, or on one the loop may not use.
-
-    It reads the launch line only. A model in a shell variable passes here; ``audit`` sees what ran.
-    """
+    """Commands of a lane's launcher that start an agent on no model, or on one the loop may not
+    use. Flags held in a shell variable, and programs that start an agent themselves, pass here;
+    ``audit`` sees what ran."""
+    commands, inner = _commands(text)
     problems = []
-    for line in text.replace("\\\n", " ").splitlines():
-        found = _LAUNCH.search(line) if not line.lstrip().startswith("#") else None
-        if not found or not _SESSION[found[1]].search(found[2]):
+    for words in commands:
+        while words and (words[0][0] in _KEYWORDS or re.match(r"\w+=", words[0][1])):
+            words = words[1:]
+        names = [Path(plain).name for plain, _ in words]
+        if names and names[0] in _WRAPPERS:
+            known = {*HARNESSES, *_SHELLS, "loop_models.py"}
+            start = next((i for i, name in enumerate(names) if name in known), len(names))
+            words, names = words[start:], names[start:]
+        if not names:
             continue
-        harness, rest = found[1], found[2]
-        flag = r"--model" if harness == "claude" else r"(?:--model|-m)"
-        named = re.search(rf"(?:^|\s){flag}(?:\s+|=)[\"']?([^\s\"']+)", rest)
-        if not named:
-            problems.append(f"names no model: {' '.join(line.split())[:100]}")
-        elif (
-            "$" not in named[1]
-            and table
-            and not _match(harness, named[1], loop_models(table, harness))
-        ):
-            problems.append(
-                f"{named[1]} is not a loop model for {harness}: {' '.join(line.split())[:80]}"
-            )
-    return problems
+        if names[0] in _SHELLS:
+            at = next((i for i, n in enumerate(names) if re.fullmatch(r"-[a-z]*c[a-z]*", n)), None)
+            inner += [plain for plain, _ in words[at + 1 : at + 2]] if at is not None else []
+        elif names[0] == "eval":
+            inner.append(" ".join(plain for plain, _ in words[1:]))
+        if names[0] not in HARNESSES or (len(words) > 1 and words[1][0] in _NO_SESSION):
+            continue
+        harness, shown = names[0], " ".join(written for _, written in words)[:100]
+        named = _named(harness, [plain for plain, _ in words[1:]])
+        if not any(flag != "--fallback-model" for flag, _ in named):
+            if not any(_MANY.search(written) for _, written in words[1:]):
+                problems.append(f"names no model: {shown}")
+            continue
+        for _, model in named:
+            if (
+                "$" not in model
+                and table
+                and not _match(harness, model, loop_models(table, harness))
+            ):
+                problems.append(f"{model} is not a loop model for {harness}: {shown}")
+                break
+    return problems + [problem for part in inner for problem in script_problems(part, table)]
 
 
 def claude_logs(cwd: Path) -> Path:
@@ -345,7 +423,7 @@ def audit(
 
 
 def lane_paths(root: Path) -> list[Path]:
-    """Every registered worktree of the repository except the main checkout."""
+    """Every registered worktree of the repository except the main checkout and ``root``."""
     done = subprocess.run(
         ["git", "worktree", "list", "--porcelain"],
         cwd=root,
@@ -354,7 +432,35 @@ def lane_paths(root: Path) -> list[Path]:
         timeout=60,
     )
     paths = [Path(ln[9:]) for ln in done.stdout.splitlines() if ln.startswith("worktree ")]
-    return [path for path in paths if path != root]
+    return [path for path in paths[1:] if path != root]  # git lists the main checkout first
+
+
+def _state(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def seen_lanes(state: Path, root: Path) -> list[Path]:
+    """The lanes of now and those ``track_lanes`` noted; a cleanup removes them before the audit."""
+    noted = _state(state).get("lanes")
+    now = [str(path) for path in lane_paths(root)]
+    return [Path(p) for p in sorted({*(noted if isinstance(noted, list) else []), *now})]
+
+
+def track_lanes(state: Path, root: Path) -> None:
+    """Note the lanes of now in the audit's state file; a failure never stops the loop."""
+    try:
+        lanes = [str(path) for path in seen_lanes(state, root)]
+        old = _state(state)
+        if lanes != old.get("lanes"):
+            fresh = state.with_name(state.name + ".tmp")
+            fresh.write_text(json.dumps({**old, "lanes": lanes}), encoding="utf-8")
+            fresh.replace(state)
+    except (OSError, subprocess.SubprocessError):
+        return
 
 
 def main(argv: Sequence[str] | None = None) -> int:
