@@ -10,6 +10,9 @@ that reads the repository, not earlier chats.
 Agents forget between sessions and tend to report their own work as done. Here progress lives in files
 in the repo, and a task only counts once it has been reviewed, merged and recorded in the backlog.
 
+It runs on four projects in Rust/CUDA and Python, with about 6,700 merged PRs so far. The
+[field notes](docs/field-notes.md) give the figures and the failures that shaped the design.
+
 ## What you need
 
 - Git and Python 3.11+.
@@ -71,6 +74,17 @@ starts the next. A watchdog nudges or replaces a stuck round, turns repeated fai
 [`scripts/lanes.py`](.agent/supervisor.md#live-work) starts long work in lanes that outlive a
 round, reports which have finished or died, and releases finished lanes' tabs and worktrees by rule.
 Nothing else depends on either; leave them out to keep driving rounds by hand.
+
+## Companion tools
+
+Two separate tools from the same setup, each optional:
+
+- [gpuqueue](https://github.com/TKontu/gpuqueue): leases, a fair queue and a dashboard for one
+  machine's GPUs, local models and CPU, shared by many projects and agents at once. Parallel lanes
+  reserve compute there instead of assuming it is free.
+- [reviewserver](https://github.com/TKontu/reviewserver): one hub for every project's review pages,
+  each at its own hostname. People review documents, labels and results in the browser, and agents
+  read the answers back with `review answers`.
 
 ## Reference
 
