@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -23,9 +24,12 @@ def text(value):
 
 
 def git(repo, *args):
-    return subprocess.check_output(
-        ["git", "-C", str(repo), *args], text=True, stderr=subprocess.PIPE
-    ).strip()
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(repo), *args], text=True, stderr=subprocess.PIPE
+        ).strip()
+    except subprocess.CalledProcessError as error:
+        raise ValueError(error.stderr.strip() or f"git {args[0]} failed") from None
 
 
 def commit(repo, ref):
@@ -53,7 +57,10 @@ def read(path):
 def save(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    with temporary.open("w") as handle:
+        handle.write(json.dumps(data, indent=2) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     temporary.replace(path)
 
 
@@ -102,13 +109,19 @@ def validate_result(data, manifest, assignment):
 def initialize(repo, root, args):
     require(not root.exists(), "Round already exists")
     require(not git(repo, "status", "--porcelain"), "Start from a clean checkout")
-    git(repo, "check-ignore", "-q", ".agent-runs/probe")
+    try:
+        git(repo, "check-ignore", "-q", ".agent-runs/probe")
+    except ValueError:
+        raise ValueError(
+            "Add .agent-runs/ to .gitignore before initializing a round"
+        ) from None
     base = commit(repo, args.base)
     for other in root.parent.glob("*/round.json"):
-        require(
-            read(other).get("state") == "closed",
-            f"Unreconciled round: {other.parent.name}",
-        )
+        try:
+            state = read(other).get("state")
+        except ValueError:
+            raise ValueError(f"Unreadable round record: {other}") from None
+        require(state == "closed", f"Unreconciled round: {other.parent.name}")
     save(
         root / "round.json",
         {
@@ -189,6 +202,7 @@ def resolve(repo, root, manifest, args):
         require(assignment["state"] == "result-ready", "No candidate result to resolve")
         result = read(inside(root, assignment["results"][-1]))
         validate_result(result, manifest, assignment)
+        require(text(args.head), "Merged resolution needs the reviewed --head")
         require(
             args.head == result["head_sha"],
             "Review does not match the current result head",
@@ -205,6 +219,40 @@ def resolve(repo, root, manifest, args):
         assignment["reviewed_head"] = args.head
     assignment["state"] = args.outcome
     assignment["resolution"] = args.evidence
+
+
+def validate_handoff(handoff):
+    """Shape checks shared by close and check-handoff; Main-SHA identity is close's job."""
+    require(
+        len(handoff.splitlines()) <= 50 and len(handoff.split()) <= 500,
+        "Handoff is too long",
+    )
+    timestamp = re.search(
+        r"^Generated-UTC: ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)$",
+        handoff,
+        re.MULTILINE,
+    )
+    require(timestamp is not None, "Handoff needs Generated-UTC: YYYY-MM-DDTHH:MM:SSZ")
+    try:
+        datetime.strptime(timestamp[1], "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise ValueError("Handoff Generated-UTC must be a valid UTC timestamp") from None
+    for heading in ("Round delta", "Open work", "Next action"):
+        section = re.search(
+            rf"^## {heading}[ \t]*\n(.*?)(?=^## |\Z)",
+            handoff,
+            re.MULTILINE | re.DOTALL,
+        )
+        body = re.sub(r"<!--.*?-->", "", section[1], flags=re.DOTALL) if section else ""
+        # Template placeholders such as <One exact action> are not content; autolinks are.
+        body = re.sub(
+            r"^[ \t]*<(?![^>\n]*://)[^<>\n]*>[ \t]*$", "", body, flags=re.MULTILINE
+        )
+        require(re.search(r"\w", body), f"Handoff needs a nonempty '{heading}' section")
+    require(
+        re.search(r"^Main-SHA: (?:[0-9a-f]{40}|[0-9a-f]{64})$", handoff, re.MULTILINE),
+        "Handoff needs Main-SHA: <full commit SHA>",
+    )
 
 
 def close(repo, root, manifest, args):
@@ -238,33 +286,8 @@ def close(repo, root, manifest, args):
         f"Main-SHA: {final}" in handoff.splitlines(),
         "Handoff must name the final main SHA",
     )
-    require(
-        len(handoff.splitlines()) <= 50 and len(handoff.split()) <= 500,
-        "Handoff is too long",
-    )
+    validate_handoff(handoff)
     require(text(args.evidence), "Closure needs final verification evidence")
-    timestamp = re.search(
-        r"^Generated-UTC: ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)$",
-        handoff,
-        re.MULTILINE,
-    )
-    require(timestamp is not None, "Handoff needs Generated-UTC: YYYY-MM-DDTHH:MM:SSZ")
-    try:
-        datetime.strptime(timestamp[1], "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
-        raise ValueError("Handoff Generated-UTC must be a valid UTC timestamp") from None
-    for heading in ("Round delta", "Open work", "Next action"):
-        section = re.search(
-            rf"^## {heading}[ \t]*\n(.*?)(?=^## |\Z)",
-            handoff,
-            re.MULTILINE | re.DOTALL,
-        )
-        body = re.sub(r"<!--.*?-->", "", section[1], flags=re.DOTALL) if section else ""
-        # Template placeholders such as <One exact action> are not content; autolinks are.
-        body = re.sub(
-            r"^[ \t]*<(?![^>\n]*://)[^<>\n]*>[ \t]*$", "", body, flags=re.MULTILINE
-        )
-        require(re.search(r"\w", body), f"Handoff needs a nonempty '{heading}' section")
     manifest.update(
         state="closed",
         final_main_sha=final,
@@ -274,10 +297,35 @@ def close(repo, root, manifest, args):
     )
 
 
+def reconcile_result(root, args):
+    """Store passing local-gate evidence for a records-only reconcile head; no base equality.
+
+    scripts/merge_guard.py accepts it for a PR that changes only `[merge_guard] record_paths`.
+    """
+    require(FULL_SHA.fullmatch(args.head or ""), "--head must be a full commit SHA")
+    data = read(Path(args.result))
+    require(isinstance(data, dict), "Result must be a JSON object")
+    require(data.get("head_sha", args.head) == args.head, "Result head does not match --head")
+    checks = data.get("checks")
+    require(isinstance(checks, list) and checks, "Result needs gate checks")
+    require(all(isinstance(c, dict) for c in checks), "Each check must be an object")
+    require(all(c.get("status") == "passed" for c in checks), "Not all gate checks passed")
+    save(root / f"reconcile-{args.head[:12]}.json", dict(data, head_sha=args.head))
+
+
 def parser():
     command = argparse.ArgumentParser(description=__doc__)
     command.add_argument("--repo", type=Path, default=Path.cwd())
     actions = command.add_subparsers(dest="action", required=True)
+    actions.add_parser(
+        "check-handoff", help="Validate a handoff's shape without touching any round"
+    ).add_argument("handoff", type=Path)
+    reconcile = actions.add_parser(
+        "reconcile-result", help="Store passing local-gate evidence for a reconcile PR head"
+    )
+    reconcile.add_argument("round")
+    reconcile.add_argument("--head", required=True)
+    reconcile.add_argument("--result", required=True)
     for name in ("init", "assign", "record", "resolve", "close", "status"):
         sub = actions.add_parser(name)
         sub.add_argument("round")
@@ -311,6 +359,10 @@ def parser():
 def main():
     args = parser().parse_args()
     try:
+        if args.action == "check-handoff":
+            validate_handoff(args.handoff.read_text())
+            print(f"{args.handoff}: valid handoff")
+            return 0
         repo = args.repo.resolve()
         require(
             Path(git(repo, "rev-parse", "--show-toplevel")).resolve() == repo,
@@ -327,6 +379,10 @@ def main():
             )
             if args.action == "status":
                 print(json.dumps(manifest, indent=2))
+                return 0
+            if args.action == "reconcile-result":
+                reconcile_result(root, args)
+                print(f"{args.round}: {args.action} recorded")
                 return 0
             require(manifest["state"] == "open", "Round is closed")
             if args.action == "assign":

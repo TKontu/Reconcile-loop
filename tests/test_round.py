@@ -101,6 +101,45 @@ class RoundTests(unittest.TestCase):
             "## Next action\nRead the backlog and select executable work.\n"
         )
 
+    GATE = ["python3 -m unittest discover -s tests && git diff --check"]
+
+    def gate_result(self, head, checks=None):
+        data = {
+            "status": "result-ready",
+            "head_sha": head,
+            "checks": checks
+            if checks is not None
+            else [{"command": self.GATE, "status": "passed", "evidence": "local gate"}],
+        }
+        path = self.repo / ".agent-runs/gate.json"
+        path.write_text(json.dumps(data))
+        return path
+
+    def test_reconcile_result_stores_passing_gate_evidence_by_head(self):
+        self.start()
+        head = "c" * 40  # need not equal the round base
+        self.cli("reconcile-result", "R1", "--head", head, "--result", str(self.gate_result(head)))
+        stored = json.loads((self.repo / f".agent-runs/R1/reconcile-{head[:12]}.json").read_text())
+        self.assertEqual(stored["head_sha"], head)
+        self.assertEqual(stored["checks"][0]["status"], "passed")
+
+    def test_reconcile_result_rejects_unpassed_or_mismatched_gate(self):
+        self.start()
+        head = "c" * 40
+        cases = {
+            "skipped": [{"command": self.GATE, "status": "skipped", "evidence": "x"}],
+            "empty": [],
+        }
+        for label, checks in cases.items():
+            with self.subTest(label):
+                path = self.gate_result(head, checks)
+                self.cli("reconcile-result", "R1", "--head", head, "--result", str(path), ok=False)
+        short = self.gate_result("abc")
+        self.cli("reconcile-result", "R1", "--head", "abc", "--result", str(short), ok=False)
+        other = self.gate_result("d" * 40)
+        self.cli("reconcile-result", "R1", "--head", head, "--result", str(other), ok=False)
+        self.assertEqual(list((self.repo / ".agent-runs/R1").glob("reconcile-*")), [])
+
     def test_close_rejects_incomplete_handoff_without_closing_round(self):
         self.start()
         self.cli(
@@ -136,6 +175,16 @@ class RoundTests(unittest.TestCase):
                 )
                 self.assertIn(diagnostic, rejected.stderr)
                 self.assertEqual(self.manifest()["state"], "open")
+
+    def test_check_handoff_validates_shape_without_a_round(self):
+        path = self.repo / "HANDOFF.md"
+        path.write_text(self.handoff())
+        self.cli("check-handoff", str(path))
+        self.assertFalse((self.repo / ".agent-runs/R1").exists())
+        template = Path(__file__).resolve().parents[1] / "templates/handoff.md"
+        self.assertIn("Generated-UTC", self.cli("check-handoff", str(template), ok=False).stderr)
+        path.write_text(self.handoff(sha="abc"))
+        self.assertIn("Main-SHA", self.cli("check-handoff", str(path), ok=False).stderr)
 
     def test_close_rejects_unfilled_handoff_template_sections(self):
         self.start()
@@ -603,8 +652,36 @@ class RoundTests(unittest.TestCase):
         self.spec.unlink()
         self.git("add", ".gitignore")
         self.git("commit", "-qm", "remove runtime ignore")
-        self.cli("init", "R1", "--base", "main", ok=False)
+        rejected = self.cli("init", "R1", "--base", "main", ok=False)
+        self.assertIn(".gitignore", rejected.stderr)
         self.assertFalse((self.repo / ".agent-runs/R1").exists())
+
+    def test_git_failure_reports_git_reason(self):
+        rejected = self.cli("init", "R1", "--base", "no-such-ref", ok=False)
+        self.assertIn("fatal:", rejected.stderr)
+
+    def test_unreadable_round_record_names_the_file(self):
+        self.start()
+        (self.repo / ".agent-runs/R1/round.json").write_text("")
+        rejected = self.cli("init", "R2", "--base", "main", ok=False)
+        self.assertIn("round.json", rejected.stderr)
+
+    def test_merged_resolution_requires_the_reviewed_head(self):
+        self.start()
+        self.cli("record", "R1", "--result", str(self.submit()))
+        rejected = self.cli(
+            "resolve",
+            "R1",
+            "A1",
+            "--outcome",
+            "merged",
+            "--merge",
+            self.base,
+            "--evidence",
+            "reviewed",
+            ok=False,
+        )
+        self.assertIn("--head", rejected.stderr)
 
     def test_unsafe_round_id_and_dirty_base_are_rejected(self):
         self.cli("init", "../outside", "--base", "main", ok=False)

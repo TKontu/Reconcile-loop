@@ -80,12 +80,16 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.repo / ".agent/config.toml").exists())
         self.assertEqual((self.repo / "README.md").read_text(), "Project\n")
         lock = self.lock()
-        self.assertEqual(lock["runners"], [])
+        self.assertEqual(lock["components"], [])
+        self.assertFalse((self.repo / "scripts/round_supervisor.py").exists())
+        self.assertFalse((self.repo / "scripts/merge_guard.py").exists())
         self.assertEqual(lock["files"]["SPEC.md"], digest(self.repo / "SPEC.md"))
         ignored = (self.repo / ".gitignore").read_text().splitlines()
         self.assertEqual(ignored[0], "build/")
         self.assertIn(".agent-runs/", ignored)
         self.assertIn("HANDOFF.md", ignored)
+        self.assertIn("*.pid", ignored)
+        self.assertIn("*.sock", ignored)
         help_text = subprocess.run(
             [sys.executable, str(self.repo / "scripts/round.py"), "--help"],
             capture_output=True,
@@ -98,7 +102,8 @@ class InstallTests(unittest.TestCase):
         self.install("--claude", "--codex")
         self.assertTrue((self.repo / ".claude/commands/takeoff.md").is_file())
         self.assertTrue((self.repo / ".agents/skills/reconcile-loop/SKILL.md").is_file())
-        self.assertEqual(self.lock()["runners"], ["claude", "codex"])
+        self.assertTrue((self.repo / ".agents/skills/takeoff/SKILL.md").is_file())
+        self.assertEqual(self.lock()["components"], ["claude", "codex"])
         self.commit("install")
         (self.pack / ".claude/commands/takeoff.md").write_text("new wrapper\n")
         self.install()
@@ -106,8 +111,68 @@ class InstallTests(unittest.TestCase):
             (self.repo / ".claude/commands/takeoff.md").read_text(), "new wrapper\n"
         )
 
+    def test_codex_alone_brings_the_agent_files_its_skills_read(self):
+        self.install("--codex")
+        self.assertTrue((self.repo / ".claude/agents/review-lens.md").is_file())
+        self.assertFalse((self.repo / ".claude/commands").exists())
+
+    def test_supervisor_and_merge_guard_are_opt_in_and_run(self):
+        self.install("--supervisor", "--merge-guard")
+        scripts = ["round_supervisor.py", "lanes.py", "merge_guard.py"]
+        scripts += [s for s in ("loop_models.py",) if (self.pack / "scripts" / s).is_file()]
+        for script in scripts:
+            path = self.repo / "scripts" / script
+            self.assertTrue(path.is_file(), script)
+            ran = subprocess.run(
+                [sys.executable, str(path), "--help"], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(ran.returncode, 0, f"{script}: {ran.stderr}")
+        self.assertEqual(self.lock()["components"], ["merge-guard", "supervisor"])
+
+    def test_all_installs_every_component(self):
+        self.install("--all")
+        self.assertEqual(
+            self.lock()["components"], ["claude", "codex", "merge-guard", "supervisor"]
+        )
+
+    def test_an_old_lock_with_runners_is_read_as_components(self):
+        self.install("--claude")
+        lock = self.lock()
+        lock["runners"] = lock.pop("components")
+        (self.repo / ".agent/pack.lock").write_text(json.dumps(lock))
+        self.commit("install with an old lock")
+        self.install()
+        self.assertEqual(self.lock()["components"], ["claude"])
+
+    def test_one_command_fetches_a_pinned_release_when_run_from_stdin(self):
+        def pack_git(*args):
+            subprocess.run(["git", "-C", str(self.pack), *args], check=True, capture_output=True)
+
+        pack_git("init", "-q", "-b", "main")
+        pack_git("-c", "user.name=T", "-c", "user.email=t@example.invalid", "add", "-A")
+        pack_git("-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "v")
+        pack_git("tag", "v9.9.9")
+        (self.pack / "SPEC.md").write_text("after the release\n")
+        pack_git("-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qam", "n")
+        script = (self.pack / "scripts/install.py").read_text()
+        ran = subprocess.run(
+            [sys.executable, "-", ".", "--source", str(self.pack), "--ref", "v9.9.9"],
+            input=script, cwd=self.repo, capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertNotEqual((self.repo / "SPEC.md").read_text(), "after the release\n")
+        lock = self.lock()
+        self.assertEqual((lock["pack"], lock["ref"]), ("v9.9.9", "v9.9.9"))
+        self.assertEqual(lock["source"], str(self.pack))
+
+    def test_a_ref_that_does_not_exist_is_refused_and_writes_nothing(self):
+        subprocess.run(["git", "-C", str(self.pack), "init", "-q"], check=True)
+        bad = self.install("--source", str(self.pack), "--ref", "no-such-ref", ok=False)
+        self.assertIn("Cannot install", bad.stderr)
+        self.assertFalse((self.repo / ".agent").exists())
+
     def test_installed_links_resolve(self):
-        self.install("--claude", "--codex")
+        self.install("--all")
         for file in self.repo.rglob("*.md"):
             if ".git" in file.relative_to(self.repo).parts:
                 continue

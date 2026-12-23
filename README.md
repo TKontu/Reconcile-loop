@@ -1,104 +1,96 @@
 # Reconcile-loop
 
-A small repo-native workflow for architecture-constrained agent engineering.
+A workflow for running coding agents on a project in short rounds. In each round a planner agent picks
+small tasks, separate agents implement them on their own branches, the PRs are reviewed and merged,
+and the backlog is updated to match what was actually merged. The next round starts in a new session
+that reads the repository, not earlier chats.
 
-> Agents are disposable. Project state is durable.
+![The reconcile loop: takeoff, plan-round, parallel execute-task lanes, review-round, merge-round, reconcile, handoff, then /clear and repeat](loop.png)
 
-```text
-architecture + current frontier
-  → plan → isolated execution → review → merge → reconcile
-  → fresh planner → repeat
-```
+Agents forget between sessions and tend to report their own work as done. Here progress lives in files
+in the repo, and a task only counts once it has been reviewed, merged and recorded in the backlog.
 
-**A round ends when its observations are reconciled into project state, not merely when its PRs merge.**
-The architecture defines the target; one backlog records current status and dependencies. Assignments
-bound execution, PRs carry evidence, and a fresh planner reconstructs state without previous chats.
-Only the next executable frontier needs detailed planning.
+## What you need
 
-## Quick start
+- Git and Python 3.11+.
+- A coding agent: Claude Code, Codex, or any agent that can follow a Markdown prompt.
+- In your project: a document describing what you are building, a backlog of tasks (plain Markdown
+  is fine) and a command that checks your work, such as your test suite.
 
-For people, from a clean checkout of your project:
+## Quickstart
 
-```sh
-git clone https://github.com/TKontu/Reconcile-loop ../Reconcile-loop
-python3 ../Reconcile-loop/scripts/install.py . --claude --codex
-```
-
-Then ask your agent to follow [bootstrap](.agent/commands/bootstrap.md) (`/bootstrap` in Claude Code)
-and commit the result. Each round runs `takeoff → plan-round → execute-task (one per executor) →
-review-round → merge-round → reconcile`. To update, pull the pack, rerun the installer and merge any
-`*.pack-new` files.
-
-For agents, paste this prompt:
-
-> Adopt Reconcile-loop in this repository. Clone https://github.com/TKontu/Reconcile-loop into a
-> temporary directory, run its `scripts/install.py` against this repository root from a clean
-> checkout (add `--claude` and/or `--codex` for the runners in use), then follow
-> `.agent/commands/bootstrap.md`. Stop with a ready first item or named setup gaps; do not dispatch,
-> publish or merge.
-
-## Adopt it
-
-Bring your own architecture, README and backlog. Ask an agent to follow
-[bootstrap](.agent/commands/bootstrap.md). It maps existing paths and verification into
-[the config template](.agent/config.example.toml), adapts [AGENTS.md](templates/AGENTS.md), and prepares
-one small executable item. Your project need not adopt any particular taxonomy, stack or agent vendor.
-
-The pack contains:
-
-- [A short protocol](SPEC.md) and the eight [phase procedures](.agent/commands/bootstrap.md).
-- Optional read-only [status](.agent/commands/status.md) and advisory [PR verdict](.agent/commands/pr-verdict.md)
-  helpers.
-- [Assignment](templates/assignment.md), [result](templates/result.json),
-  [item](templates/item.md) and [handoff](templates/handoff.md) templates.
-- A standard-library [round CLI](scripts/round.py) for local records and packet/result checks.
-- One [worked round](examples/one-round.md).
-
-Install from a clone or release of this repository into a clean checkout of your project:
+From the root of a clean checkout of your project:
 
 ```sh
-python3 path/to/Reconcile-loop/scripts/install.py path/to/project --claude --codex
+curl -fsSL https://raw.githubusercontent.com/TKontu/Reconcile-loop/main/scripts/install.py | python3 - . --all
 ```
 
-It copies `.agent/`, `scripts/round.py`, `templates/`, `SPEC.md`, `examples/one-round.md` and the
-MIT notice (`.agent/LICENSE`), preserving relative paths, and ignores `.agent-runs/` and HANDOFF.md.
-The runner flags are optional and remembered. `.agent/pack.lock` records the pack version and
-installed file hashes. Rerun the same command from a newer pack to update: unmodified files are
-replaced, while locally edited or pre-existing files are kept with the new version beside them as
-`*.pack-new` to merge and delete. It never writes your README, AGENTS.md or `.agent/config.toml`.
-Use `--dry-run` to preview. Copying the same paths manually remains supported.
-Keep your project's README and merge its operating contract from the template. Optional entry points
-are one `.agents/skills/reconcile-loop/` skill, ten `.claude/commands/` wrappers and three
-`.claude/agents/` subagents (review lens, CI watcher, quick fixer). All use the same canonical
-procedures. If your runner does not discover them, read the procedure directly as a prompt.
-Ignore `.agent-runs/` and HANDOFF.md; keep durable findings in tracked records or PRs.
+The installer fetches the pack (add `--ref vX.Y.Z` to pin a release) and copies the core files. `--all`
+adds every optional part; pick `--claude`, `--codex`, `--supervisor` or `--merge-guard` instead to
+take only some. It never overwrites a file you already have: the pack's version goes beside it as
+`*.pack-new` for you to merge. `.agent/pack.lock` records what was installed, so running the same
+command again updates unmodified files and leaves your edits alone. To read the script before
+running it, clone the repository and run `python3 path/to/Reconcile-loop/scripts/install.py . --all`.
+Copying the folders by hand works too.
+
+Review and commit what it added, then open your agent in the project and run bootstrap:
+
+- Claude Code: `/bootstrap`
+- Codex: `$bootstrap`
+- Other agents: "Follow `.agent/commands/bootstrap.md`"
+
+Bootstrap writes `.agent/config.toml` with your real paths and check command, adds the workflow rules
+to your `AGENTS.md`, ignores `.agent-runs/` and gets one task ready. It does not start any work.
 
 ## Run a round
 
-| Phase | Contract |
-| --- | --- |
-| [takeoff](.agent/commands/takeoff.md) | Reconstruct current state; no selection or mutations |
-| [plan-round](.agent/commands/plan-round.md) | Choose executable work and produce packets; no execution |
-| [execute-task](.agent/commands/execute-task.md) | Implement in isolation and return evidence; no merge |
-| [review-round](.agent/commands/review-round.md) | Verify current heads against scope and acceptance |
-| [merge-round](.agent/commands/merge-round.md) | Merge authorized reviewed changes serially |
-| [reconcile](.agent/commands/reconcile.md) | Update project truth and close the round |
-| [handoff](.agent/commands/handoff.md) | Record a bounded delta for the next fresh session |
+| Step | Who | What happens |
+| --- | --- | --- |
+| [takeoff](.agent/commands/takeoff.md) | Planner, new session | Reads the repo and reports where things stand |
+| [plan-round](.agent/commands/plan-round.md) | Planner | Picks tasks and writes one assignment file per task |
+| [execute-task](.agent/commands/execute-task.md) | One agent per task, own checkout | Implements, runs checks, opens a PR, returns a result file |
+| [review-round](.agent/commands/review-round.md) | Planner and a reviewer | Checks each PR against its assignment |
+| [merge-round](.agent/commands/merge-round.md) | Whoever may merge, usually you | Merges approved PRs |
+| [reconcile](.agent/commands/reconcile.md) | Planner | Updates the backlog to match what merged and closes the round |
+| [handoff](.agent/commands/handoff.md) | Planner | Writes a short note for the next session |
 
-Planner decisions remain with the planner; executors own only assigned work. Existing authorization
-applies; reserved decisions block dependent work while independent authorized work can continue.
+Start each step the same way as bootstrap (`/takeoff`, `$takeoff`, or point the agent at the file).
+You carry files between agents: give each implementing agent its assignment from `.agent-runs/`, then
+record the result it returns with `python3 scripts/round.py record`. The script only keeps the round
+records consistent. It does not start agents, run tests or merge. The [worked example](examples/one-round.md)
+shows a full round with commands.
 
-The CLI requires Python 3.11+ and Git. Run `python3 scripts/round.py --help`. It does not launch agents,
-run your tests, approve work, contact the PR host, merge branches or manage service locks. Use one
-coordinator and run ledger writes serially. Manual packet delivery is supported; unattended
-supervision can be added later against the same contracts.
+Optional helpers: [status](.agent/commands/status.md) reports on the backlog without changing anything,
+and [pr-verdict](.agent/commands/pr-verdict.md) gives an advisory review of one PR.
+[`scripts/merge_guard.py`](scripts/merge_guard.py) merges one reviewed PR only at its reviewed head
+and leaves operator-owned paths to the operator; deny raw `gh pr merge` in your agent settings to
+make it the only merge path for a planner with delegated merge authority. Claude Code also
+gets three subagents (review-lens, ci-watcher, quick-fixer). Their Codex skills read the same files
+under `.claude/agents/`, so copy that folder for Codex too.
 
-## Maintain this pack
+## Run rounds unattended (optional)
 
-Run `python3 -m unittest discover -s tests` and `git diff --check`. The tests use temporary local Git
-repositories; no service, network, third-party Python dependency or agent runtime is required.
+[`scripts/round_supervisor.py`](.agent/supervisor.md) drives the same steps without you: from a
+Herdr pane it starts a fresh Claude Code session per round, waits for a validated handoff, then
+starts the next. A watchdog nudges or replaces a stuck round, turns repeated failure into a diagnosing round, and never approves a dialog; see its "Running unattended" checklist.
+`python3 scripts/round_supervisor.py up --for 8h` opens the loop and a dashboard;
+`/loop-manager` (`$loop-manager` in Codex) watches it from another session.
+[`scripts/lanes.py`](.agent/supervisor.md#live-work) starts long work in lanes that outlive a
+round, reports which have finished or died, and releases finished lanes' tabs and worktrees by rule.
+Nothing else depends on either; leave them out to keep driving rounds by hand.
 
-Only `main` is maintained. The [expanded experimental snapshot](https://github.com/TKontu/Reconcile-loop/tree/docs/standalone-patterns)
-is retained for reference and receives no parallel feature development.
+## Reference
 
-Licensed under the [MIT License](LICENSE). Retain its notice when copying the scaffolding.
+- [SPEC.md](SPEC.md): the full rules.
+- [.agent/commands/](.agent/commands/bootstrap.md): instructions for each step.
+- [templates/](templates/assignment.md): assignment, result, task and handoff templates.
+- `python3 scripts/round.py --help`: the round script.
+- [.agent/supervisor.md](.agent/supervisor.md): the optional unattended loop.
+
+## Contributing
+
+Run `python3 -m unittest discover -s tests` and `git diff --check`. The tests need no network or extra
+packages. Only `main` is maintained; an older, larger version is kept on the
+[docs/standalone-patterns](https://github.com/TKontu/Reconcile-loop/tree/docs/standalone-patterns) branch.
+
+MIT licensed ([LICENSE](LICENSE)). Keep the notice when you copy the files.
