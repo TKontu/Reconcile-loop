@@ -262,6 +262,39 @@ Then continue with the normal round instructions below.
 """
 
 
+def model_table() -> dict[str, dict[str, list[str]]]:
+    """The table of models this process runs on. Without one nothing may start: ModelError naming
+    the file and the reason."""
+    path = ROOT / ".agent" / "config.toml"
+    try:
+        table = loop_models.parse_table(CONFIG)
+        if not table:
+            loop_models.load_table(ROOT)  # says why when the file exists but cannot be read
+    except loop_models.ModelError as exc:
+        raise loop_models.ModelError(f"{path}: {exc}") from exc
+    if not table:
+        reason = "has no [supervisor.models] table" if path.exists() else "is missing"
+        raise loop_models.ModelError(f"{path} {reason}; see .agent/config.example.toml")
+    return table
+
+
+def settle_planner_model(planner: str, model: str) -> str:
+    """The planner's model from the table, before anything starts. A refusal ends the command and
+    is posted to the news once a round: nobody may be looking at this terminal."""
+    try:
+        return loop_models.resolve(model_table(), planner, "planner", model)
+    except loop_models.ModelError as exc:
+        text = f"The loop did not start: {exc}".replace(f"{ROOT}/", "")[:NOTE_MAX]
+        with contextlib.suppress(OSError, ValueError):  # the refusal stands without its note
+            current = (_load(STATE / "current.json") or {}).get("round")
+            if not any(
+                isinstance(e, dict) and (e.get("text"), e.get("round")) == (text, current)
+                for e in read_news()
+            ):
+                news("issue", text, "models")
+        sys.exit(f"refusing: {exc}")
+
+
 def harness_rules(config: dict[str, Any]) -> str:
     """Round-prompt rules for `[supervisor] models` and `lane_harnesses`; empty without either."""
     sup = config.get("supervisor", {})
@@ -396,6 +429,11 @@ class Tracker:
     last_cause: str = ""
     repeats: int = 0
     main_at_start: str = ""
+
+
+# The round's kind and the breaker's counters, kept in current.json for a restart that adopts it.
+KEPT_ACROSS_RESTART = ("diagnosing", "diagnose_reason", "recycles", "no_advance", "last_cause",
+                       "repeats")  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -753,12 +791,7 @@ class Supervisor:
     def pin_model(self) -> None:
         """Settle the planner's model before anything starts; never the CLI's own default."""
         named, self.extra = loop_models.take_model(self.extra)
-        try:
-            self.planner_model = loop_models.resolve(
-                loop_models.parse_table(CONFIG), self.planner, "planner", self.planner_model or named
-            )
-        except loop_models.ModelError as exc:
-            sys.exit(f"refusing: {exc}")
+        self.planner_model = settle_planner_model(self.planner, self.planner_model or named)
 
     def audit_models(self, now: float) -> None:
         """After a round: one dashboard issue when a loop session ran on a model no role lists.
@@ -811,7 +844,8 @@ class Supervisor:
         _dump(
             STATE / "current.json",
             {"round": round_no, "session": self.session, "tab": self.tab, "started": now,
-             "main_at_start": sha, "planner": self.planner, "model": self.planner_model},
+             "main_at_start": sha, "planner": self.planner, "model": self.planner_model,
+             **{key: getattr(self.t, key) for key in KEPT_ACROSS_RESTART}},
         )  # fmt: skip
         keep = dataclasses.asdict(self.t)
         keep.update(
@@ -859,7 +893,8 @@ class Supervisor:
         self.session, self.tab = cur["session"], cur["tab"]
         now = time.time()
         self.t = Tracker(round=cur["round"], started=cur["started"], last_progress=now,
-                         main_at_start=cur.get("main_at_start", ""))  # fmt: skip
+                         main_at_start=cur.get("main_at_start", ""),
+                         **{key: cur[key] for key in KEPT_ACROSS_RESTART if key in cur})  # fmt: skip
         log(f"adopted round {cur['round']} session={self.session}")
         return True
 
@@ -1593,11 +1628,12 @@ def status() -> int:
 
 
 def dry_run(cfg: Config, planner: str = "", model: str = "") -> int:
-    """Show the policy and the read-only preconditions; start and change nothing."""
+    """Show the policy and the read-only preconditions; start and change nothing. Refuses what
+    `run` refuses, without the note in the news."""
     planner = planner or str(CONFIG.get("supervisor", {}).get("planner", "claude"))
     model = model or str(CONFIG.get("supervisor", {}).get("planner_model", ""))
     try:
-        model = loop_models.resolve(loop_models.parse_table(CONFIG), planner, "planner", model)
+        model = loop_models.resolve(model_table(), planner, "planner", model)
         print(f"planner={planner} model={model}")
     except loop_models.ModelError as exc:
         print(f"planner={planner} REFUSED: {exc}")
@@ -1671,6 +1707,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         set_deadline(args.duration)
         return 0
     if args.cmd == "up":
+        sup = CONFIG.get("supervisor", {})
+        named = loop_models.take_model(args.planner_arg)[0]
+        settle_planner_model(  # refuse here, before the tabs: `run` would refuse out of sight
+            args.planner or str(sup.get("planner", "claude")),
+            args.planner_model or str(sup.get("planner_model", "")) or named,
+        )
         if args.limit:
             set_deadline(args.limit)
         extra = [f"--set={item}" for item in args.set]

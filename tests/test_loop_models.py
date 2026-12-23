@@ -70,6 +70,16 @@ class ResolveTests(unittest.TestCase):
             with self.subTest(models=models), self.assertRaises(lm.ModelError):
                 lm.parse_table({"supervisor": {"models": models}})
 
+    def test_a_supervisor_section_or_models_entry_that_is_not_a_table_is_refused(self):
+        for config in (
+            {"supervisor": "claude"},
+            {"supervisor": {"models": "claude-opus-5-5"}},
+            {"supervisor": {"models": ["claude-opus-5-5"]}},
+        ):
+            with self.subTest(config=config), self.assertRaises(lm.ModelError):
+                lm.parse_table(config)
+        self.assertEqual(lm.parse_table({"supervisor": {}}), {})
+
     def test_an_unreadable_config_is_refused_not_read_as_no_table(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(lm.load_table(Path(tmp)), {})
@@ -280,7 +290,18 @@ class AuditTests(unittest.TestCase):
         self.claude("/w/main", "plan/subagents/agent-1.jsonl", (late, "m3", "claude-fable-5-2"))
         with mock.patch.object(lm, "_recent", return_value=True):
             found = lm.audit(TABLE, 0.0, root=Path("/w/main"), session="plan")
-        self.assertEqual(found, [("claude-fable-5-2", "planner", 1)])
+        self.assertEqual(found, [("claude-fable-5-2", "planner subagent", 1)])
+
+    def test_the_planners_own_transcript_and_its_subagents_are_reported_apart(self):
+        late = "2030-01-01T10:00:00.000Z"
+        self.claude("/w/main", "plan.jsonl", (late, "m1", "claude-fable-5-2"))
+        self.claude("/w/main", "plan/subagents/agent-1.jsonl", (late, "m2", "claude-fable-5-2"))
+        with mock.patch.object(lm, "_recent", return_value=True):
+            found = lm.audit(TABLE, 0.0, root=Path("/w/main"), session="plan")
+        self.assertCountEqual(
+            found,
+            [("claude-fable-5-2", "planner", 1), ("claude-fable-5-2", "planner subagent", 1)],
+        )
 
     def test_a_planners_consult_agent_is_deliberate_a_lanes_is_not(self):
         late = "2030-01-01T10:00:00.000Z"

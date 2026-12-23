@@ -943,10 +943,80 @@ class RoleModelTests(unittest.TestCase):
         sup = self.supervisor(MODELS, planner="agy")
         self.assertEqual(sup.planner_model, "claude-opus-5-5-high")
 
-    def test_a_planner_without_a_named_model_is_refused(self):
-        with self.assertRaisesRegex(SystemExit, "name the model"):
-            self.supervisor({})
-        self.assertEqual(self.supervisor({}, planner_model="opus").planner_model, "opus")
+    def test_without_a_table_nothing_starts_and_the_news_says_why_once(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)):
+            for kw in ({}, {"planner_model": "opus"}, {"planner_model": "opus"}):
+                with self.subTest(kw=kw), self.assertRaisesRegex(SystemExit, "config.toml"):
+                    self.supervisor({}, **kw)
+            issues = [e for e in rs.read_news() if e["kind"] == "issue"]
+        self.assertEqual(len(issues), 1)
+        self.assertIn("did not start", issues[0]["text"])
+        self.assertIn(".agent/config.toml", issues[0]["text"])
+        self.assertNotIn(str(rs.ROOT), issues[0]["text"])
+
+    def test_a_config_whose_supervisor_section_is_not_a_table_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)):
+            with self.assertRaisesRegex(SystemExit, "must be a table"):
+                self.supervisor({"supervisor": {"models": "claude-opus-5-5"}})
+
+    def test_a_dry_run_refuses_what_run_refuses_without_a_note(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(rs, "STATE", Path(tmp)),
+            mock.patch.object(rs, "CONFIG", {}),
+            mock.patch("sys.stdout", io.StringIO()) as out,
+        ):
+            self.assertEqual(rs.dry_run(CFG, "claude", "opus"), 1)
+            self.assertEqual(rs.read_news(), [])
+        self.assertIn("REFUSED", out.getvalue())
+
+    def test_up_refuses_before_it_opens_any_tab(self):
+        opened = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(rs, "STATE", Path(tmp)),
+            mock.patch.object(rs, "CONFIG", {}),
+            mock.patch.object(rs, "up", lambda *a, **k: opened.append(a) or 0),
+        ):
+            with self.assertRaisesRegex(SystemExit, "refusing"):
+                rs.main(["up", "--planner-model", "opus"])
+            with mock.patch.object(rs, "CONFIG", MODELS):
+                self.assertEqual(rs.main(["up"]), 0)
+        self.assertEqual(len(opened), 1)
+
+    def test_a_restarted_supervisor_keeps_the_kind_and_counters_of_the_round_it_adopts(self):
+        class Starting(FakeHerdr):
+            def new_tab(self):
+                return "t", "p"
+
+            def start(self, *_a, **_k):
+                return None
+
+            def prompt(self, _text):
+                return 0, ""
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(rs, "STATE", Path(tmp)),
+            mock.patch.object(rs, "CONFIG", MODELS),
+            mock.patch.object(rs.time, "sleep"),
+            mock.patch.object(rs, "main_sha", lambda _r: "a"),
+        ):
+            first = rs.Supervisor(CFG, (), Starting([]))
+            first.pin_model()
+            first.t = tracker(diagnosing=True, diagnose_reason="main unchanged", recycles=1,
+                              no_advance=2, last_cause="ci-down", repeats=1)  # fmt: skip
+            first.begin_round(5)
+            own = {"name": rs.AGENT, "cwd": str(rs.ROOT)}
+            second = rs.Supervisor(CFG, (), FakeHerdr([own]))
+            self.assertTrue(second.adopt())
+        kept = {k: getattr(second.t, k) for k in rs.KEPT_ACROSS_RESTART}
+        self.assertEqual(
+            kept,
+            {"diagnosing": True, "diagnose_reason": "main unchanged", "recycles": 1,
+             "no_advance": 2, "last_cause": "ci-down", "repeats": 1},
+        )  # fmt: skip
+        self.assertEqual(second.t.round, 5)
 
     def test_a_planner_model_outside_the_table_is_refused_however_it_is_given(self):
         for kw in (
@@ -1066,8 +1136,9 @@ class PlannerHarnessTests(unittest.TestCase):
 
     def test_up_forwards_planner_options(self):
         captured: list[list[str]] = []
-        with mock.patch.object(
-            rs, "up", side_effect=lambda extra: captured.append(list(extra)) or 0
+        with (
+            mock.patch.object(rs, "up", side_effect=lambda extra: captured.append(list(extra)) or 0),
+            mock.patch.object(rs, "CONFIG", MODELS),
         ):
             rc = rs.main(["up", "--planner", "agy", "--planner-effort", "high"])
         self.assertEqual(rc, 0)
