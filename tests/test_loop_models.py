@@ -4,7 +4,6 @@ import importlib.util
 import json
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -111,13 +110,6 @@ class LaunchTests(unittest.TestCase):
             ["Agent(model:fable)", "Agent(model:claude-fable-5-2*)"],
         )
 
-    def test_planner_flags_check_and_pin_a_model_among_the_extra_flags(self):
-        model, flags = lm.planner_flags(TABLE, "claude", ["--verbose", "--model=opus"])
-        self.assertEqual((model, flags[:3]), ("claude-opus-5-5", ("--verbose", "--model", model)))
-        for extra in (["--model", "fable"], ["--model=sonnet"]):
-            with self.subTest(extra=extra), self.assertRaises(lm.ModelError):
-                lm.planner_flags(TABLE, "claude", extra)
-
     def test_run_places_the_model_after_a_subcommand(self):
         argv = lm.command(TABLE, "codex", "increment", "", ["exec", "-C", "w", "task"])
         self.assertEqual(argv, ["codex", "exec", "-m", "gpt-a", "-C", "w", "task"])
@@ -156,97 +148,6 @@ class LaunchTests(unittest.TestCase):
     def test_run_leaves_the_task_text_alone(self):
         argv = lm.command(TABLE, "claude", "increment", "", ["-p", "--", "explain --model fable"])
         self.assertEqual(argv[-1], "explain --model fable")
-
-
-class LauncherScriptTests(unittest.TestCase):
-    def test_launches_that_name_a_listed_model_pass(self):
-        for line in (
-            'claude -p --model claude-opus-5-5 "task"',
-            "claude -p \\\n  --model sonnet \\\n  task",
-            'codex exec -m gpt-a "task"',
-            "python3 scripts/loop_models.py run claude --role increment -- -p task",
-            'claude -p --model "$MODEL" task',  # not knowable here; the audit sees what ran
-            "claude --version",
-            "claude -p --model claude-opus-5-5>out.log",
-            "codex exec -m gpt-a>out.log x 2>err.log",
-            'CMD=(claude -p "$(cat p.md)")\nCMD+=(--model opus)\n"${CMD[@]}"',
-            "A=(\n  codex  # main (default), don't drop\n  'claude (x)'\n)",
-            "cat > p.md <<'---'\ncodex reviews this\n---",
-            "cat > p.md <<'END OF'\ncodex reviews this\nEND OF",
-            "codex exec --help",
-            "claude -p --help",
-            "claude agents",
-            "claude setup-token",
-            "uv add codex",
-            'case "$1" in\n  codex) echo a;;\n  claude|agy) echo b;;\nesac',
-            'claude() { scripts/loop_models.py run claude -- "$@"; }',
-            "AGENTS=(claude codex)\necho ok",
-            "uv run python x.py --judge codex --n 3",
-            "uv run python x.py --agent claude",
-            "gq run -n codex -c cpu:8 -- codex exec -m gpt-a x",
-            "timeout 60 herdr agent start l --kind claude --pane p -- --model claude-opus-5-5",
-            "timeout 5 pgrep -f claude",
-            "bash post.sh <<'EOF'\ncodex reviews this\nEOF",
-            "cat <<'END-PROMPT'\ncodex reviews this\nEND-PROMPT",
-            "cat <<\\EOF > run.txt\ncodex reviews this\nEOF",
-            "echo $((1 << 2)); cat x 2>&1",
-            "claude mcp list",
-            "codex login status",
-            "command -v claude",
-            "# claude -p task",
-            "echo hello",
-            'echo "then claude -p x"',
-            "codex exec -mgpt-a task",
-            "codex exec -c model=gpt-a task",
-            "claude -p $(cat task.md) --model opus 2>&1 | tee log",
-            'claude "${args[@]}"',
-            "cat > run.txt <<'EOF'\nclaude -p don't\nEOF\necho ok",
-            "gq run -c cpu:8 -- uv run python scripts/loop_models.py run claude -- -p task",
-        ):
-            with self.subTest(line=line):
-                self.assertEqual(lm.script_problems(line, TABLE), [])
-
-    def test_unnamed_or_unlisted_launches_are_reported(self):
-        for line in (
-            'claude -p "task"',
-            "cd x && claude -p task",
-            "FOO=1 claude -p --model fable task",
-            "gq run -c cpu:8 -- claude -p task",
-            "timeout 60 codex exec task",
-            "agy -p task",
-            "opencode run task",
-            'claude --permission-mode auto "task"',
-            'codex "task"',
-            'codex e "task"',
-            "codex review",
-            'bash -lc "claude -p task"',
-            "if ! claude -p task; then echo no; fi",
-            "setsid -f nohup claude -p task",
-            "nice -n 5 uv run claude -p task",
-            "timeout -k 5 60 claude -p task",
-            "claude -p --model opus a; claude -p b",
-            'claude -p "explain --model opus"',
-            "claude -p --model opus --fallback-model fable a",
-            'out="$(claude -p task)"',
-            "echo it's\nclaude -p task",
-            "exec claude",
-            'A=("$(claude -p task)")',
-            "time -p claude -p task",
-            "eval eval eval claude -p task",
-            "exec -a lane claude -p task",
-            "npx -y @openai/codex exec task",
-            "sudo -u dev env -u X A=1 claude -p task",
-            "cat <<E | bash\nclaude -p task\nE",
-            "cat > lane <<E\n#!/bin/bash\nclaude -p task\nE",
-            "cat > x.txt <<MISSING\nclaude -p task",
-            "case x in a) claude -p task;; esac",
-            "codex exec -c 'model = \"gpt-b\"' task",
-            "codex exec -cmodel=gpt-b task",
-            'claude -p "$(cat $O/prompt.txt)" --verbose > $O/out.jsonl 2> $O/err.txt',
-            'cat > $R/$3-launch.sh <<E\ncd $W\nexec claude -p "\\$P" --permission-mode auto\nE\n',
-        ):
-            with self.subTest(line=line):
-                self.assertEqual(len(lm.script_problems(line, TABLE)), 1)
 
 
 class AuditTests(unittest.TestCase):
@@ -329,26 +230,6 @@ class AuditTests(unittest.TestCase):
         with mock.patch.object(lm, "_recent", return_value=True):
             found = lm.audit(TABLE, 0.0, lanes=[Path("/w/lane")])
         self.assertEqual(found, [("gpt-b", "lane", 1)])
-
-
-class OddInputTests(unittest.TestCase):
-    def test_odd_input_neither_crashes_nor_stalls(self):
-        started = time.monotonic()
-        for text in (
-            "",
-            "eval " * 10000,
-            "eval " * 200 + "word " * 9000,
-            "sh -c '" * 3000,
-            "$(" * 20000,
-            "<<A " * 6000 + "\n" + "A\n" * 6000,
-            ">" * 40000 + " x <<A\nb\nA",
-            "tee " * 10000 + "<<A\nb\nA",
-            "A=(" * 10000 + "# a\n" * 5000,
-            "1" * 40000,
-        ):
-            with self.subTest(text=text[:20]):
-                lm.script_problems(text, TABLE)
-        self.assertLess(time.monotonic() - started, 20)
 
 
 class LaneMemoryTests(unittest.TestCase):

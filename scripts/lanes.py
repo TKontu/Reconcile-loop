@@ -13,7 +13,8 @@ writes its exit code and time to ``runner.rc``. Outside Herdr a command lane run
 ``setsid -f nohup``. The record lives in ``.agent-runs/lanes/<lane>/lane.json``.
 
 ``status`` probes each record: ``running``, ``done`` (rc 0; write-up owed), ``recorded`` (written
-up, set by ``recorded``), ``blocked`` (non-zero rc, or the agent waits on approval), ``dead`` (no
+up, set by ``recorded``), ``blocked`` (non-zero rc, rc 0 after a usage-limit notice at the end of
+``runner.log``, or the agent waits on approval), ``dead`` (no
 process and no rc; prints the resume command) or ``unknown`` (Herdr cannot be asked). An idle agent
 is still ``running``: only its result and PR say it finished. A lane started with ``--result FILE``
 probes ``done`` once that file exists and is not empty, even while its process or agent is still
@@ -39,8 +40,8 @@ pane outside the lane paths and no recorded lane worktree to attribute the tab t
 supervisor, manager and review-server tabs are never closed.
 
 An agent lane names its model: ``--role`` picks it from the table in .agent/config.toml, ``--model``
-picks another one the role lists. A launcher script that starts an agent without a listed model is
-refused (scripts/loop_models.py).
+picks another one the role lists (scripts/loop_models.py). A launcher script should start its agent
+with scripts/loop_models.py run; the audit after each round reports one that did not.
 
     start LANE --cwd DIR (--cmd SCRIPT | --agent KIND [--role R] [--model M]) [--branch B]
                [--result FILE] | status [--json]
@@ -71,6 +72,16 @@ LANE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 PROTECTED = re.compile(r"round[-_ ]?loop|review[-_ ]?server|planner|supervisor|manager", re.I)
 SETTLED = {"idle", "done", "unknown", None}  # any other pane state keeps the tab
 RELEASABLE = {"done", "recorded"}  # a record in any other state keeps its tab and worktree
+# A limit notice, not a mention of limits: the round prompt says "usage limit" and the dashboard
+# says "time limit reached". Claude Code and agy (Antigravity) wordings are both covered. The
+# supervisor reads its planner's screen with this too.
+LIMIT_RE = re.compile(
+    r"(?<!time )\blimit reached\b|\bquota (?:limit )?reached\b"
+    r"|you['’]ve (?:hit|reached) your [^\n]{0,60}?\blimit\b"
+    r"|out of (?:extra )?usage|rate.limited",
+    re.I,
+)
+LOG_TAIL = 4096  # bytes of runner.log read for a limit notice after a zero exit
 DELETED = " (deleted)"
 Run = Callable[..., tuple[int, str]]
 
@@ -300,12 +311,6 @@ def start(
         if agent is not None:
             model = models.resolve(table, agent, role, model)
             agent_args = models.launch_args(table, agent, model)
-        elif cmd is not None:
-            if problems := models.script_problems(cmd.read_text(errors="replace"), table):
-                raise LaneError(
-                    f"{cmd}: {'; '.join(problems)}. Once no shell runs it, start the "
-                    "agent there with scripts/loop_models.py run, then start the lane again"
-                )
     except models.ModelError as exc:
         raise LaneError(str(exc)) from exc
     if herdr:
@@ -376,6 +381,22 @@ def _first_int(path: Path) -> int | None:
         return None
 
 
+def _limit_line(log: Path) -> str:
+    """The usage-limit notice near the end of a lane log, if any: agy exits 0 on one."""
+    try:
+        with log.open("rb") as fh:
+            fh.seek(max(0, fh.seek(0, os.SEEK_END) - LOG_TAIL))
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    found = LIMIT_RE.search(tail)
+    if not found:
+        return ""
+    start = tail.rfind("\n", 0, found.start()) + 1
+    end = tail.find("\n", found.end())
+    return tail[start : end if end >= 0 else None].strip()[:200]
+
+
 def probe(record: Mapping[str, Any], seams: Seams) -> tuple[str, str]:
     """``(state, detail)``: running / done / recorded / blocked / dead / unknown."""
     if record.get("recorded"):
@@ -383,7 +404,11 @@ def probe(record: Mapping[str, Any], seams: Seams) -> tuple[str, str]:
     rc_file = Path(str(record.get("rc_file") or ""))
     if record.get("rc_file") and rc_file.is_file():
         rc = _first_int(rc_file)
-        return ("done", f"rc 0 ({rc_file})") if rc == 0 else ("blocked", f"rc {rc} ({rc_file})")
+        if rc != 0:
+            return "blocked", f"rc {rc} ({rc_file})"
+        if notice := _limit_line(Path(str(record.get("log") or rc_file.with_name("runner.log")))):
+            return "blocked", f"rc 0, but runner.log ends on a usage limit: {notice}"
+        return "done", f"rc 0 ({rc_file})"
     result_file = Path(str(record.get("result_file") or ""))
     if record.get("result_file") and result_file.is_file() and result_file.stat().st_size:
         return "done", f"result {result_file} written; its process may still be alive"

@@ -191,13 +191,6 @@ class StartTests(LaneTestCase):
                 self.start(cmd=None, agent=agent, model=model)
         self.assertFalse(any(c[1:3] == ["tab", "create"] for c in self.world.calls))
 
-    def test_a_launcher_that_starts_an_agent_without_a_model_is_refused(self):
-        launcher = self.root / "agent.sh"
-        launcher.write_text("claude -p 'do it'\n")
-        with self.assertRaisesRegex(lanes.LaneError, "names no model"):
-            self.start(cmd=launcher)
-        self.assertFalse(any(c[1:3] == ["tab", "create"] for c in self.world.calls))
-
     def test_a_running_lane_is_never_relaunched(self):
         self.start()
         run = Path(self.root / ".agent-runs/lanes/a1/runner.pid")
@@ -252,6 +245,22 @@ class ProbeTests(LaneTestCase):
         self.assertEqual(lanes.probe(rec, seams), ("blocked", f"rc 3 ({files / 'runner.rc'})"))
         rec["recorded"] = "round 5"
         self.assertEqual(lanes.probe(rec, seams)[0], "recorded")
+
+    def test_a_zero_exit_after_a_usage_limit_notice_is_blocked_not_done(self):
+        seams = self.world.seams()
+        rec, files = self.record(log=str(self.root / "run" / "runner.log"))
+        (files / "runner.rc").write_text("0\n2026-01-01T00:00:00Z\n")
+        log = files / "runner.log"
+        log.write_text("checked the usage limit docs\nall done\n")
+        self.assertEqual(lanes.probe(rec, seams)[0], "done")
+        log.write_text(
+            "x" * 9000 + "\nerror: Third-party quota reached. Please switch to Gemini models"
+            " or upgrade your subscription. Resets in 8h47m1s.\n"
+        )
+        state, detail = lanes.probe(rec, seams)
+        self.assertEqual(state, "blocked")
+        self.assertIn("usage limit", detail)
+        self.assertIn("Resets in 8h47m1s", detail)
 
     def test_a_written_result_file_finishes_a_lane_whose_driver_is_still_alive(self):
         seams = self.world.seams()

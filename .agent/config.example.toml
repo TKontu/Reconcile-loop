@@ -33,7 +33,7 @@ merge_authority = "designated reviewer/operator; executor never self-merges"
 # Optional: only read by scripts/round_supervisor.py (see .agent/supervisor.md).
 # [supervisor]
 # name = "my-repo"          # Herdr name slug; defaults to the checkout's directory name
-# planner = "claude"        # planner harness: claude (default), agy, codex or opencode
+# planner = "claude"        # planner harness: claude (default), agy or codex; opencode: lanes only
 # permission_mode = "auto"   # unattended sessions cannot answer approval dialogs
 # lane_harnesses = ["agy", "codex", "claude", "opencode"]   # executor preference; next one on a limit
 # manager_names = ["loop-manager-my-repo"]           # sessions that never block `run`
@@ -56,15 +56,17 @@ merge_authority = "designated reviewer/operator; executor never self-merges"
 # watch = ["claude-haiku-5-5", "claude-sonnet-5-5"]
 # consult = "claude-fable-5-2"
 #
-# [supervisor.models.agy]
-# planner = "claude-opus-5-5-high"
-# increment = ["claude-opus-5-5-medium", "claude-sonnet-5-5-medium"]
-# watch = "claude-sonnet-5-5-low"
+# [supervisor.models.agy]           # Gemini runs on agy's own quota. Claude through agy
+#                                   # (claude-opus-5-5-high, claude-sonnet-5-5-medium, ...) uses a
+#                                   # separate, smaller third-party quota: list it after these.
+# planner = "gemini-4-neon-high"
+# increment = ["gemini-4-neon-medium", "gemini-4-neon-low"]
+# watch = ["gemini-4-neon-low", "gemini-helium-low"]
 # consult = "gemini-4-carbon-high"
 #
 # [supervisor.models.codex]
 # planner = "gpt-6.2-astra"
 # increment = "gpt-6.2-astra"
 #
-# [supervisor.models.opencode]      # every harness in lane_harnesses needs an increment model
-# increment = "provider/model-id"
+# [supervisor.models.opencode]      # lanes only; every harness in lane_harnesses needs an increment model
+# increment = "provider/model-id"   # placeholder: pick one from `opencode models`
