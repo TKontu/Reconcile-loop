@@ -108,17 +108,18 @@ PERMISSION_ARGS = (
 PLANNER_KINDS = ("claude", "codex", "opencode", "agy")
 
 
-def _load_loop_models() -> Any:
-    """scripts/loop_models.py, beside this file: the role/model table and its checks."""
-    path = Path(__file__).resolve().with_name("loop_models.py")
-    spec = importlib.util.spec_from_file_location("loop_models", path)
+def _load(name: str) -> Any:
+    """scripts/<name>.py, beside this file: loop_models (the role/model table) or lanes."""
+    path = Path(__file__).resolve().with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod  # dataclasses look their module up there
     spec.loader.exec_module(mod)
     return mod
 
 
-loop_models = _load_loop_models()
+loop_models = _load("loop_models")
 
 
 def planner_arguments(
@@ -161,14 +162,7 @@ def planner_arguments(
 
 
 PROJECT_LOGS = Path.home() / ".claude" / "projects" / re.sub(r"[/.]", "-", str(ROOT))
-# A limit notice, not a mention of limits: the round prompt says "usage limit" and the dashboard
-# says "time limit reached". Claude Code and agy (Antigravity) wordings are both covered.
-LIMIT_RE = re.compile(
-    r"(?<!time )\blimit reached\b|\bquota (?:limit )?reached\b"
-    r"|you['’]ve (?:hit|reached) your [^\n]{0,60}?\blimit\b"
-    r"|out of (?:extra )?usage|rate.limited",
-    re.I,
-)
+LIMIT_RE = _load("lanes").LIMIT_RE  # one wording list for the planner's screen and lane logs
 RESET_IN_RE = re.compile(r"\bresets? in ((?:\d+(?:\.\d+)?[dhms])+)", re.I)
 RESET_AT_RE = re.compile(
     r"\b(?:resets?|continue automatically)(?: at| on)? "

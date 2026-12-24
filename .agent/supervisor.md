@@ -6,8 +6,8 @@ procedures and `scripts/round.py` never depend on it; delete the script and the 
 hand. The supervisor itself is a plain process with no LLM; the only model is the per-round
 orchestrator it starts.
 
-Requirements: a POSIX system, Python 3.11+, `herdr`, a supported planner CLI (`claude`, `agy`,
-`codex`, or `opencode`) and an authenticated `gh`, with the
+Requirements: a POSIX system, Python 3.11+, `herdr`, a supported planner CLI (`claude`, `agy` or
+`codex`) and an authenticated `gh`, with the
 project bootstrapped (`.agent/config.toml` present with a model table, see [Models](#models);
 `.agent-runs/` ignored). Commands run from a
 Herdr pane (`HERDR_ENV=1`) in the project root.
@@ -15,8 +15,10 @@ Herdr pane (`HERDR_ENV=1`) in the project root.
 ## How a round turns over
 
 1. The supervisor opens tab `round-planner-<repo>`, starts the configured planner (`claude` by
-   default, or `--planner agy|codex|opencode` / `[supervisor] planner`) as Herdr
+   default, or `--planner agy|codex` / `[supervisor] planner`) as Herdr
    agent `round-planner-<repo>`, and submits the round prompt: takeoff, then one full round.
+   `opencode` runs lanes only: its interactive command does not document `-m` and accepts unknown
+   options silently, so a planner's model pin could be dropped unseen.
 2. The orchestrator's last action is `round_supervisor.py complete --outcome continue`. It refuses
    unless `HANDOFF.md` was written this round, passes `python3 scripts/round.py check-handoff` and
    ends with one `## Main path` line (below).
@@ -86,7 +88,9 @@ python3 $L cleanup           # dry run; --go acts
 - `status` never reads Herdr's `idle` as finished: an idle agent lane stays `running` until its
   result and PR are checked and it is marked `recorded`. A recycled pid reads as gone. A lane
   started with `--result FILE` reads `done` once that file exists and is not empty, even if its
-  driver never exits, so a finished lane does not keep rounds waiting.
+  driver never exits, so a finished lane does not keep rounds waiting. A `--cmd` lane that exits 0
+  with a usage-limit notice near the end of `runner.log` reads `blocked`, not `done`: agy exits 0
+  when its quota is out.
 - `cleanup --go` runs after `/merge-round` and before `/handoff`. It closes a lane tab only when
   every pane in it is settled, the lane is not carried in `HANDOFF.md`, its record (if any) is
   `done` or `recorded`, and its worktree is finished or gone. A tab carried by name protects its
@@ -216,9 +220,9 @@ therefore names a model at every launch, from one table in `.agent/config.toml`
   an `issue` in the news, since nobody may be watching that terminal. `lanes.py start` refuses a
   harness, role or model the table does not list; without a table it refuses an unnamed model. A
   restarted supervisor that adopts a live round keeps that round's kind (diagnosing or not) and
-  the breaker's counters. A launcher script that starts
-  an agent without a listed model is refused too. `scripts/loop_models.py run <harness> --role <role>
-  -- <flags>` starts a headless CLI pinned to the role.
+  the breaker's counters. `scripts/loop_models.py run <harness> --role <role> -- <flags>` starts a
+  headless CLI pinned to the role; a `--cmd` lane's launcher should start its agent that way, since
+  the launcher itself is not read.
 - **Inside Claude sessions.** `lanes.py --agent claude` and `loop_models.py run claude` pass
   `availableModels` and a denial of the `fable-consult` agent through `--settings`, so a lane and its
   subagents cannot select the consult model. The planner can start `fable-consult`, and nothing else
@@ -236,10 +240,8 @@ therefore names a model at every launch, from one table in `.agent/config.toml`
 
 Limits: codex, agy and opencode have no allow-list here, so a session of theirs could still switch
 model; the audit reads Claude and Codex transcripts only, and of a planner only a Claude one. It
-covers lanes whose worktree was already removed if a poll (every `fingerprint_s`) saw them. The launcher check reads the commands it
-can recognise: flags in a shell variable, or a program that starts an agent itself, pass it and are
-seen only by the audit. A running
-supervisor keeps its old settings until it is restarted.
+covers lanes whose worktree was already removed if a poll (every `fingerprint_s`) saw them. A
+running supervisor keeps its old settings until it is restarted.
 
 ## Operating it
 
