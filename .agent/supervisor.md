@@ -8,7 +8,8 @@ orchestrator it starts.
 
 Requirements: a POSIX system, Python 3.11+, `herdr`, a supported planner CLI (`claude`, `agy`,
 `codex`, or `opencode`) and an authenticated `gh`, with the
-project bootstrapped (`.agent/config.toml` present, `.agent-runs/` ignored). Commands run from a
+project bootstrapped (`.agent/config.toml` present with a model table, see [Models](#models);
+`.agent-runs/` ignored). Commands run from a
 Herdr pane (`HERDR_ENV=1`) in the project root.
 
 ## How a round turns over
@@ -209,8 +210,13 @@ therefore names a model at every launch, from one table in `.agent/config.toml`
 | `watch` | CI polling, lookups, small chores |
 | `consult` | one deliberate question when the loop is badly stuck or a critical question is open; never a round, a lane, a review or anything scheduled |
 
-- **At launch.** `round_supervisor.py run` and `lanes.py start` refuse a harness, role or model the
-  table does not list; without a table they refuse an unnamed model. A launcher script that starts
+- **At launch.** `round_supervisor.py run`, `up` and `run --dry-run` refuse, before anything starts,
+  a config that is missing, unreadable or without this table, and a planner model the table does
+  not list. The refusal names the file and the reason; `run` and `up` also post it once a round as
+  an `issue` in the news, since nobody may be watching that terminal. `lanes.py start` refuses a
+  harness, role or model the table does not list; without a table it refuses an unnamed model. A
+  restarted supervisor that adopts a live round keeps that round's kind (diagnosing or not) and
+  the breaker's counters. A launcher script that starts
   an agent without a listed model is refused too. `scripts/loop_models.py run <harness> --role <role>
   -- <flags>` starts a headless CLI pinned to the role.
 - **Inside Claude sessions.** `lanes.py --agent claude` and `loop_models.py run claude` pass
@@ -222,8 +228,10 @@ therefore names a model at every launch, from one table in `.agent/config.toml`
   `Agent(model:fable)` and `Agent(model:claude-fable*)`. This covers the manager's session and every
   lane worktree. The `fable-consult` agent pins its own model, so it stays available to the manager and the planner.
 - **After each round.** The supervisor reads the transcripts of the planner, its subagents and the
-  lane worktrees since the last check and posts one `issue` naming any model outside the table (the
-  planner's own `fable-consult` calls are not reported).
+  lane worktrees since the last check and posts one `issue` naming any model outside the table.
+  The planner's own transcript is labelled `planner` and its subagents `planner subagent`; an
+  Agent call that names no model runs on its parent's. The planner's own `fable-consult` calls are
+  not reported.
   `scripts/loop_models.py audit --hours 24` does the same by hand for lanes.
 
 Limits: codex, agy and opencode have no allow-list here, so a session of theirs could still switch
