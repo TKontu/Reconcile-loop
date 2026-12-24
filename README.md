@@ -19,14 +19,21 @@ in the repo, and a task only counts once it has been reviewed, merged and record
 
 ## Quickstart
 
+From the root of a clean checkout of your project:
+
 ```sh
-git clone https://github.com/TKontu/Reconcile-loop /tmp/reconcile-loop   # add --branch vX.Y.Z to pin a release
-cd your-project
-cp -r /tmp/reconcile-loop/{.agent,.agents,.claude,scripts,templates,examples,SPEC.md} .
+curl -fsSL https://raw.githubusercontent.com/TKontu/Reconcile-loop/main/scripts/install.py | python3 - . --all
 ```
 
-If your project already has `.claude/` or `.agents/`, merge by hand instead of overwriting. Then open
-your agent in the project and run bootstrap:
+The installer fetches the pack (add `--ref vX.Y.Z` to pin a release) and copies the core files. `--all`
+adds every optional part; pick `--claude`, `--codex`, `--supervisor` or `--merge-guard` instead to
+take only some. It never overwrites a file you already have: the pack's version goes beside it as
+`*.pack-new` for you to merge. `.agent/pack.lock` records what was installed, so running the same
+command again updates unmodified files and leaves your edits alone. To read the script before
+running it, clone the repository and run `python3 path/to/Reconcile-loop/scripts/install.py . --all`.
+Copying the folders by hand works too.
+
+Review and commit what it added, then open your agent in the project and run bootstrap:
 
 - Claude Code: `/bootstrap`
 - Codex: `$bootstrap`

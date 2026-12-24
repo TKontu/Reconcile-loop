@@ -5,7 +5,9 @@ Read the project’s existing AGENTS.md and `.agent/config.toml` if present; fol
 Input: project repository and its architecture, README and backlog.
 
 1. Inspect existing instructions, files, Git status and verification tools. Preserve user changes.
-2. Copy or merge `.agent/commands/`, `.agent/config.example.toml`, `scripts/round.py`, `templates/`
+2. Install the pack with its `scripts/install.py` (see the pack's README), or copy by hand. After the
+   installer, merge every `*.pack-new` file it reports into the project's version, then delete it.
+   Copy or merge `.agent/commands/`, `.agent/config.example.toml`, `scripts/round.py`, `templates/`
    and `SPEC.md`, plus `examples/one-round.md` for its linked walkthrough. Optionally install `.agents/skills/` (the router, named command skills and helper skills), the `.claude/commands/`
    wrappers and `.claude/agents/` subagents. They reference the same procedures.
    `scripts/round_supervisor.py`, `scripts/lanes.py` and `scripts/loop_models.py` with `.agent/supervisor.md` are a further
