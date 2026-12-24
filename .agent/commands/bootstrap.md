@@ -8,7 +8,7 @@ Input: project repository and its architecture, README and backlog.
 2. Copy or merge `.agent/commands/`, `.agent/config.example.toml`, `scripts/round.py`, `templates/`
    and `SPEC.md`, plus `examples/one-round.md` for its linked walkthrough. Optionally install `.agents/skills/` (the router, named command skills and helper skills), the `.claude/commands/`
    wrappers and `.claude/agents/` subagents. They reference the same procedures.
-   `scripts/round_supervisor.py` and `scripts/lanes.py` with `.agent/supervisor.md` are a further
+   `scripts/round_supervisor.py`, `scripts/lanes.py` and `scripts/loop_models.py` with `.agent/supervisor.md` are a further
    option for unattended rounds; `scripts/merge_guard.py` is an optional merge path for delegated
    merge authority.
    Nothing else depends on them. Preserve these relative paths and retain the
