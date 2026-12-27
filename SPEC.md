@@ -7,9 +7,12 @@ and local merge policy. Linked item details carry complete acceptance. Source an
 actual behavior; neither a handoff nor a conversation replaces these records.
 
 The planner selects work, assigns ownership, reviews outcomes and updates cross-item state. Executors
-work in isolated checkouts and return evidence. The designated reviewer/operator authorizes integration.
-An agent's ready verdict is not merge permission. Routine choices within authorized scope proceed;
-target changes and reserved actions follow project policy.
+work in isolated checkouts and return evidence. Integration follows `[policy] merge_authority`; by
+default, from round 1 the planner merges independently reviewed PRs, routine work and tactical
+detours that serve the plan and end vision alike, through `scripts/merge_guard.py` without pausing.
+The operator decides only a change that reverses the plan's direction, drifts from the end vision, or
+touches `.agent/config.toml`, `.claude/*` or `scripts/merge_guard.py`. A ready verdict alone is
+not merge permission.
 
 ## One round, three records
 

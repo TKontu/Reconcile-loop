@@ -17,6 +17,7 @@ CORE = [
     ".agent/config.example.toml",
     ".agent/LICENSE",
     "scripts/round.py",
+    "scripts/merge_guard.py",
     "templates/assignment.md",
     "examples/one-round.md",
 ]
@@ -82,7 +83,6 @@ class InstallTests(unittest.TestCase):
         lock = self.lock()
         self.assertEqual(lock["components"], [])
         self.assertFalse((self.repo / "scripts/round_supervisor.py").exists())
-        self.assertFalse((self.repo / "scripts/merge_guard.py").exists())
         self.assertEqual(lock["files"]["SPEC.md"], digest(self.repo / "SPEC.md"))
         ignored = (self.repo / ".gitignore").read_text().splitlines()
         self.assertEqual(ignored[0], "build/")
@@ -116,8 +116,8 @@ class InstallTests(unittest.TestCase):
         self.assertTrue((self.repo / ".claude/agents/review-lens.md").is_file())
         self.assertFalse((self.repo / ".claude/commands").exists())
 
-    def test_supervisor_and_merge_guard_are_opt_in_and_run(self):
-        self.install("--supervisor", "--merge-guard")
+    def test_supervisor_is_opt_in_and_runs_beside_the_core_merge_guard(self):
+        self.install("--supervisor")
         scripts = ["round_supervisor.py", "lanes.py", "merge_guard.py"]
         scripts += [s for s in ("loop_models.py",) if (self.pack / "scripts" / s).is_file()]
         for script in scripts:
@@ -127,7 +127,18 @@ class InstallTests(unittest.TestCase):
                 [sys.executable, str(path), "--help"], capture_output=True, text=True, check=False
             )
             self.assertEqual(ran.returncode, 0, f"{script}: {ran.stderr}")
-        self.assertEqual(self.lock()["components"], ["merge-guard", "supervisor"])
+        self.assertEqual(self.lock()["components"], ["supervisor"])
+
+    def test_the_old_merge_guard_option_and_lock_entry_still_install(self):
+        self.install("--merge-guard")
+        self.assertTrue((self.repo / "scripts/merge_guard.py").is_file())
+        lock = self.lock()
+        self.assertEqual(lock["components"], [])
+        lock["components"] = ["merge-guard"]
+        (self.repo / ".agent/pack.lock").write_text(json.dumps(lock))
+        self.commit("install with an old lock")
+        self.install()
+        self.assertEqual(self.lock()["components"], [])
 
     def test_shim_mode_runs_one_shared_copy_against_this_project(self):
         (self.repo / ".agent").mkdir()
@@ -136,7 +147,7 @@ class InstallTests(unittest.TestCase):
             '[merge_guard]\nmethod = "nope"\n'
         )
         self.commit("config")
-        self.install("--supervisor", "--merge-guard", "--shim")
+        self.install("--supervisor", "--shim")
         shared = self.pack / "scripts"
         self.assertEqual(self.lock()["shared"], str(shared))
         for script in ("round_supervisor.py", "lanes.py", "loop_models.py", "merge_guard.py"):
@@ -186,7 +197,7 @@ class InstallTests(unittest.TestCase):
     def test_all_installs_every_component(self):
         self.install("--all")
         self.assertEqual(
-            self.lock()["components"], ["claude", "codex", "merge-guard", "supervisor"]
+            self.lock()["components"], ["claude", "codex", "supervisor"]
         )
 
     def test_an_old_lock_with_runners_is_read_as_components(self):

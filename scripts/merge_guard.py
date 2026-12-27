@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Merge one reviewed PR only at its reviewed head, leaving operator-owned paths to the operator.
 
-Optional helper: the core workflow never depends on it. Needs an authenticated `gh`.
+The default merge path, installed with the core; `[policy] merge_authority` decides who runs it.
+Needs an authenticated `gh`.
 
     python3 scripts/merge_guard.py PR --head FULL_REVIEWED_SHA [--dry-run]
 
@@ -13,9 +14,10 @@ reviewed head and changes no operator-owned path. GitHub re-checks the head at m
 and whether a PR decides an operator-owned question are the planner's duties; this script cannot
 see them.
 
-Operator-owned paths: `.agent/config.toml`, `.claude/*` and this script always; then either
-`[merge_guard] operator_paths` (glob patterns; a plain directory covers everything under it) or,
-when that is unset, the `[project] architecture` and `decisions` records the config declares.
+Operator-owned paths: `.agent/config.toml`, `.claude/*` and this script always, plus any
+`[merge_guard] operator_paths` (glob patterns; a plain directory covers everything under it).
+Nothing else is locked: plan work and tactical detours merge; a PR that reverses the plan or
+drifts from the end vision is the planner's call to hold, which no path rule can see.
 `[merge_guard] method` is `merge` (default), `squash` or `rebase`. A config that cannot be read
 or a malformed `[merge_guard]` refuses every merge.
 
@@ -95,7 +97,7 @@ def load_policy(root: Path = ROOT) -> Policy:
         raise GuardError(f"[merge_guard] method must be one of {choices}, not {method!r}")
     configured = guard.get("operator_paths")
     if configured is None:
-        extra = [str(project[k]) for k in ("architecture", "decisions") if project.get(k)]
+        extra = []
     elif isinstance(configured, list) and all(isinstance(p, str) and p for p in configured):
         extra = list(configured)
     else:

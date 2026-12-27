@@ -200,17 +200,24 @@ class PolicyTests(unittest.TestCase):
             (root / ".agent" / "config.toml").write_text(text)
         return root
 
-    def test_defaults_protect_the_declared_governance_records_and_the_guard(self):
+    def test_by_default_only_the_guard_and_permission_files_are_operator_owned(self):
         root = self.config(
             '[project]\narchitecture = "docs/arch.md"\ndecisions = "docs/decisions"\n'
             'default_branch = "trunk"\n'
         )
         policy = mg.load_policy(root)
         self.assertEqual((policy.branch, policy.method), ("trunk", "merge"))
-        for path in ("docs/arch.md", "docs/decisions/0001.md", "docs/decisions",
-                     ".agent/config.toml", ".claude/settings.json", "scripts/merge_guard.py"):  # fmt: skip
+        self.assertEqual(policy.operator_paths, mg.ALWAYS)
+        for path in (".agent/config.toml", ".claude/settings.json", "scripts/merge_guard.py"):
             self.assertTrue(mg.owned(path, policy.operator_paths), path)
-        self.assertFalse(mg.owned("src/app.py", policy.operator_paths))
+        for path in ("docs/arch.md", "docs/decisions/0001.md", "src/app.py"):  # plan detours merge
+            self.assertFalse(mg.owned(path, policy.operator_paths), path)
+
+    def test_the_example_config_delegates_merges_to_the_guard(self):
+        example = (ROOT / ".agent" / "config.example.toml").read_text()
+        policy = mg.load_policy(self.config(example))
+        self.assertEqual(policy.operator_paths, mg.ALWAYS)
+        self.assertIn("merge_guard.py", mg.tomllib.loads(example)["policy"]["merge_authority"])
 
     def test_configured_paths_and_method_are_used(self):
         root = self.config(

@@ -6,6 +6,11 @@ Confirm current head, review, required checks, mergeability and existing merge a
 each candidate. Ask only for a missing approval on a concrete reviewed change. Do not infer authority
 from a ready verdict. Resolve conflicts deliberately and renew affected checks; never force-push.
 
+Default authority, from round 1: merge reviewed routine PRs and tactical detours that serve the
+plan and end vision through `scripts/merge_guard.py` without asking. Pause for the operator only
+when a PR reverses the plan's direction, drifts from the end vision, or touches `.agent/config.toml`,
+`.claude/*` or `scripts/merge_guard.py` (the guard refuses those). A stricter project policy wins.
+
 Merge serially using the project's approved Git/PR method. With `scripts/merge_guard.py` that is
 `python3 scripts/merge_guard.py PR --head FULL_REVIEWED_HEAD`: it refuses a failed or unfinished CI check (see `allow_pending`) and,
 under `[merge_guard] require_result`, a head without a passing local-gate result. A records-only

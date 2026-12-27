@@ -33,6 +33,7 @@ CORE = [
     ".agent/config.example.toml",
     ".agent/supervisor.md",
     "scripts/round.py",
+    "scripts/merge_guard.py",
     "templates/*",
     "examples/one-round.md",
 ]
@@ -40,9 +41,8 @@ COMPONENTS = {  # optional parts; the Codex skills read the agent files under .c
     "claude": [".claude/commands/*.md", ".claude/agents/*.md"],
     "codex": [".agents/skills/*/SKILL.md", ".claude/agents/*.md"],
     "supervisor": ["scripts/round_supervisor.py", "scripts/lanes.py", "scripts/loop_models.py"],
-    "merge-guard": ["scripts/merge_guard.py"],
 }
-SHIMMED = COMPONENTS["supervisor"] + COMPONENTS["merge-guard"]
+SHIMMED = COMPONENTS["supervisor"] + ["scripts/merge_guard.py"]
 SHIM = '''#!/usr/bin/env python3
 """Installed by Reconcile-loop install.py --shim: runs the shared copy against this project."""
 import os
@@ -220,7 +220,7 @@ def main(argv=None):
     parser.add_argument("--claude", action="store_true", help="Claude Code commands and agents")
     parser.add_argument("--codex", action="store_true", help="Codex skills and the agents they read")
     parser.add_argument("--supervisor", action="store_true", help="unattended rounds and lanes")
-    parser.add_argument("--merge-guard", action="store_true", help="scripts/merge_guard.py")
+    parser.add_argument("--merge-guard", action="store_true", help=argparse.SUPPRESS)  # now core
     parser.add_argument("--all", action="store_true", help="every component above")
     parser.add_argument("--ref", default="", help="fetch this release tag or branch")
     parser.add_argument("--source", default="", help=f"fetch the pack from here ({SOURCE})")
