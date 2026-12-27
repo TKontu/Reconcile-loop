@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -364,6 +365,50 @@ class StateTests(unittest.TestCase):
         with mock.patch.object(rs.time, "sleep"), mock.patch.object(rs, "main_sha", lambda _r: "a"):
             sup.begin_round(6)
         self.assertNotIn("DIAGNOSING ROUND", sent[1])
+
+    def test_finished_lanes_are_released_between_rounds_and_a_failure_never_stops_the_loop(self):
+        calls = []
+        report = ["removed /w/p-a1 (lane/a1)", "hold /w/p-a2 (lane/a2): open-pr"]
+        fake = types.SimpleNamespace(cleanup=lambda **kw: calls.append(kw) or report)
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        tracked = mock.patch.object(rs.loop_models, "track_lanes", lambda *_a: calls.append("tracked"))
+        with tracked, mock.patch.object(rs, "_lanes_module", lambda: fake):
+            sup.release_lanes()
+        self.assertEqual(calls[0], "tracked")  # the model audit reads lane transcripts first
+        self.assertTrue(calls[1]["go"])
+        logged = (self.tmp / "supervisor.log").read_text()
+        self.assertIn("removed /w/p-a1", logged)
+        self.assertNotIn("open-pr", logged)  # holds stay quiet; the round's own cleanup lists them
+        broken = types.SimpleNamespace(cleanup=mock.Mock(side_effect=RuntimeError("gh down")))
+        with tracked, mock.patch.object(rs, "_lanes_module", lambda: broken):
+            sup.release_lanes()
+        self.assertIn("lane cleanup failed: RuntimeError('gh down')", (self.tmp / "supervisor.log").read_text())
+        with tracked, mock.patch.object(rs, "_lanes_module", lambda: None):
+            sup.release_lanes()  # lanes.py is optional
+
+    def test_a_finished_round_releases_lanes_before_the_next_one_starts(self):
+        order = []
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        sup.refresh_progress = sup.check_dead_lanes = lambda _now: None
+        sup.observe = lambda _now: None
+        sup.end_session = lambda: order.append("end")
+        sup.audit_models = lambda _now: None
+        sup.release_lanes = lambda: order.append("release")
+        sup.begin_round = lambda n: order.append(f"begin {n}")
+        with (
+            mock.patch.object(rs, "decide", lambda *_a: rs.Action("next", "complete")),
+            mock.patch.object(rs, "main_sha", lambda _r: "a"),
+            mock.patch.object(rs.time, "sleep"),
+        ):
+            self.assertTrue(sup.step())
+        self.assertEqual(order, ["end", "release", f"begin {sup.t.round + 1}"])
+
+    def test_prompts_and_launches_name_the_projects_own_entry_points(self):
+        sibling = Path(rs.__file__).resolve().with_name("lanes.py")
+        self.assertEqual(rs.entry("lanes.py"), sibling)  # a plain copy: the same file
+        (self.tmp / "scripts").mkdir()
+        (self.tmp / "scripts/lanes.py").write_text("# shim\n")
+        self.assertEqual(rs.entry("lanes.py"), self.tmp / "scripts/lanes.py")  # a shared copy
 
     def quiet_supervisor(self, herdr):
         """A supervisor in round 3 whose planner has written nothing since the round began."""
@@ -909,6 +954,52 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("RUNNING", scrolled)
         self.assertIn("item 30", scrolled)
         self.assertNotIn("item 0 ", scrolled)
+
+    def test_the_dashboard_backs_off_while_nothing_moves_and_pauses_when_halted(self):
+        self.assertEqual(rs.refresh_after("RUNNING", 0), 3.0)
+        self.assertEqual(rs.refresh_after("RUNNING", 120), 15.0)
+        self.assertEqual(rs.refresh_after("SUPERVISOR DOWN", 900), 60.0)
+        self.assertIsNone(rs.refresh_after("HALTED", 0))  # nothing moves until clear-halt
+
+    def test_only_a_change_in_the_loop_resets_the_backoff(self):
+        news = [{"at": T0, "round": 3, "kind": "result", "text": "a", "ref": ""}]
+        view = self.view(news)
+        same = rs.view_signature(view)
+        self.assertEqual(same, rs.view_signature(dict(view, now=T0 + 500)))
+        self.assertNotEqual(same, rs.view_signature(dict(view, news=news * 2)))
+        self.assertNotEqual(same, rs.view_signature(dict(view, phase=("HALTED", "x"))))
+        self.assertNotEqual(same, rs.view_signature(dict(view, lanes=[])))
+
+    def test_a_paused_dashboard_says_so(self):
+        lines = rs.render(dict(self.view([]), phase=("HALTED", "r"), paused=True), 80, 24, 0)
+        self.assertIn("paused", lines[-1])
+
+    def test_watch_polls_less_while_idle_and_not_at_all_while_halted(self):
+        clock, timeouts = [T0], []
+        running = dict(self.view([]), now=T0)
+        views = iter([running, running, running, dict(running, phase=("HALTED", "r"))])
+
+        def fake_select(_r, _w, _x, timeout=None):
+            timeouts.append(timeout)
+            if timeout is None:
+                return [0], [], []
+            clock[0] += 400
+            return [], [], []
+
+        with (
+            mock.patch.object(rs, "gather_view", lambda _h: next(views)),
+            mock.patch.object(rs, "Herdr", lambda: None),
+            mock.patch.object(rs.select, "select", fake_select),
+            mock.patch.object(rs.os, "read", lambda _fd, _n: b"q"),
+            mock.patch.object(rs.time, "time", lambda: clock[0]),
+            mock.patch.object(rs.termios, "tcgetattr", lambda _fd: None),
+            mock.patch.object(rs.termios, "tcsetattr", lambda *_a: None),
+            mock.patch.object(rs.tty, "setcbreak", lambda _fd: None),
+            mock.patch.object(rs.sys, "stdin", mock.Mock(fileno=lambda: 0)),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(rs.watch(), 0)
+        self.assertEqual(timeouts, [3.0, 15.0, 60.0, None])
 
     def test_stage_is_shown_in_the_header_not_the_feed(self):
         stage = {"at": T0, "round": 3, "kind": "stage", "text": "merge-round", "ref": ""}

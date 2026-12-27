@@ -10,6 +10,11 @@ From a clone of the pack: python3 path/to/Reconcile-loop/scripts/install.py path
 
 Run it again to update. Unmodified files are replaced; a file you edited, or one the project had
 before, is kept and the pack's version is written beside it as *.pack-new. Standard library only.
+
+--shim (from a clean local clone): the supervisor and merge-guard scripts become small shims that run
+that clone's copy against the project, so several projects share one version instead of drifting
+apart. Keep the clone at a release (git checkout v0.3.0) and update it on purpose; every shimmed
+project runs whatever it holds. Project behaviour belongs in .agent/config.toml, not in the scripts.
 """
 
 import argparse
@@ -37,12 +42,32 @@ COMPONENTS = {  # optional parts; the Codex skills read the agent files under .c
     "supervisor": ["scripts/round_supervisor.py", "scripts/lanes.py", "scripts/loop_models.py"],
     "merge-guard": ["scripts/merge_guard.py"],
 }
+SHIMMED = COMPONENTS["supervisor"] + COMPONENTS["merge-guard"]
+SHIM = '''#!/usr/bin/env python3
+"""Installed by Reconcile-loop install.py --shim: runs the shared copy against this project."""
+import os
+import runpy
+import sys
+from pathlib import Path
+
+SHARED = Path({shared!r})
+if not SHARED.is_file():
+    sys.exit(f"{{SHARED}} is missing; reinstall with Reconcile-loop's scripts/install.py --shim")
+os.environ["ROUND_SUPERVISOR_ROOT"] = str(Path(__file__).resolve().parents[1])
+if __name__ == "__main__":
+    runpy.run_path(str(SHARED), run_name="__main__")
+'''
 RENAMED = {".agent/LICENSE": "LICENSE"}
 IGNORED = [".agent-runs/", "HANDOFF.md", "*.pid", "*.sock"]
 
 
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def content(source):
+    """A pack file's bytes, or a generated shim's."""
+    return source if isinstance(source, bytes) else source.read_bytes()
+
+
+def digest(source):
+    return hashlib.sha256(content(source)).hexdigest()
 
 
 def git(repo, *args):
@@ -121,12 +146,13 @@ def apply(repo, files, locked, actions):
         target = repo / name
         if action in {"add", "update"}:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(files[name].read_bytes())
-            target.chmod(files[name].stat().st_mode & 0o777)
+            target.write_bytes(content(files[name]))
+            source = files[name]
+            target.chmod(0o755 if isinstance(source, bytes) else source.stat().st_mode & 0o777)
         if action in {"add", "update", "same"}:
             recorded[name] = digest(target)
         elif action == "conflict":
-            target.with_name(target.name + ".pack-new").write_bytes(files[name].read_bytes())
+            target.with_name(target.name + ".pack-new").write_bytes(content(files[name]))
             if name in locked:
                 recorded[name] = locked[name]
         elif action == "skip-deleted":
@@ -158,6 +184,14 @@ def install(repo, pack, args, *, source, ref):
     remembered = previous.get("components", previous.get("runners", []))
     components = sorted(chosen | {name for name in remembered if name in COMPONENTS})
     files = sources(pack, components)
+    shim = args.shim or bool(previous.get("shared"))
+    if shim:
+        if source != "local":
+            raise ValueError("--shim needs a local clone of the pack, not --ref or --source")
+        if version(pack).endswith("-dirty"):
+            raise ValueError(f"{pack} has uncommitted changes; every shimmed project would run them")
+        for name in set(SHIMMED) & set(files):
+            files[name] = SHIM.format(shared=str(pack / name)).encode()
     actions = plan(repo, files, locked)
     for action, name in actions:
         if action != "same":
@@ -167,6 +201,8 @@ def install(repo, pack, args, *, source, ref):
     recorded = apply(repo, files, locked, actions)
     lock = {"version": 2, "pack": version(pack), "source": source, "ref": ref,
             "components": components, "files": recorded}  # fmt: skip
+    if shim:
+        lock["shared"] = str(pack / "scripts")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n")
     ignore(repo)
@@ -189,6 +225,7 @@ def main(argv=None):
     parser.add_argument("--ref", default="", help="fetch this release tag or branch")
     parser.add_argument("--source", default="", help=f"fetch the pack from here ({SOURCE})")
     parser.add_argument("--dry-run", action="store_true", help="report actions only")
+    parser.add_argument("--shim", action="store_true", help="run the scripts from this clone")
     args = parser.parse_args(argv)
     try:
         repo = args.target.resolve()
