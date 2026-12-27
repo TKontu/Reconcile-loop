@@ -34,14 +34,15 @@ merge_authority = "designated reviewer/operator; executor never self-merges"
 # [supervisor]
 # name = "my-repo"          # Herdr name slug; defaults to the checkout's directory name
 # planner = "claude"        # planner harness: claude (default), agy or codex; opencode: lanes only
-# permission_mode = "auto"   # unattended sessions cannot answer approval dialogs
+# permission_mode = "auto"   # Claude planners and agent lanes; other harnesses: loop_models.UNATTENDED
+# usage_url = "http://127.0.0.1:8800/usage/cloud"   # one token row per round (gpuqueue; or set GQ_URL)
 # lane_harnesses = ["agy", "codex", "claude", "opencode"]   # executor preference; next one on a limit
 # manager_names = ["loop-manager-my-repo"]           # sessions that never block `run`
 #
 # [supervisor.harness_commands]   # launch templates; {worktree}, {task}, {model} are filled in
 # agy = 'agy --model {model} --mode auto --dangerously-skip-permissions -p "{task}"'
 # codex = 'codex exec -m {model} --approve-for-me -C {worktree} "{task}"'
-# claude = 'python3 scripts/loop_models.py run claude -- -p --permission-mode auto "{task}"'
+# claude = 'python3 scripts/loop_models.py run claude -- -p --permission-mode auto --permission-prompts none "{task}"'
 # opencode = 'opencode run --auto -m {model} "{task}"'
 
 # Models by role, read by scripts/loop_models.py. round_supervisor.py refuses to start without this

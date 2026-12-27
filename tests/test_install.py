@@ -129,6 +129,60 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(ran.returncode, 0, f"{script}: {ran.stderr}")
         self.assertEqual(self.lock()["components"], ["merge-guard", "supervisor"])
 
+    def test_shim_mode_runs_one_shared_copy_against_this_project(self):
+        (self.repo / ".agent").mkdir()
+        (self.repo / ".agent/config.toml").write_text(
+            '[supervisor.models.claude]\nplanner = "claude-opus-5-5"\n'
+            '[merge_guard]\nmethod = "nope"\n'
+        )
+        self.commit("config")
+        self.install("--supervisor", "--merge-guard", "--shim")
+        shared = self.pack / "scripts"
+        self.assertEqual(self.lock()["shared"], str(shared))
+        for script in ("round_supervisor.py", "lanes.py", "loop_models.py", "merge_guard.py"):
+            shim = (self.repo / "scripts" / script).read_text()
+            self.assertIn(str(shared / script), shim)
+            self.assertLess(len(shim.splitlines()), 20, script)
+            self.assertEqual(self.lock()["files"][f"scripts/{script}"], digest(self.repo / "scripts" / script))
+        self.assertEqual(digest(self.repo / "scripts/round.py"), digest(self.pack / "scripts/round.py"))
+
+        def run(script, *args):
+            return subprocess.run(
+                [sys.executable, str(self.repo / "scripts" / script), *args],
+                capture_output=True, text=True, check=False, cwd=self.tmp.name,
+            )  # fmt: skip
+
+        shown = run("loop_models.py", "show")  # the project's table, not the pack's
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn("claude planner: claude-opus-5-5", shown.stdout)
+        guarded = run("merge_guard.py", "1", "--head", "a" * 40)  # reads the project's policy
+        self.assertEqual(guarded.returncode, 1)
+        self.assertIn("method must be one of", guarded.stderr)
+        self.assertEqual(run("round_supervisor.py", "--help").returncode, 0)
+        self.commit("install")
+        self.install()  # a later update remembers the mode
+        self.assertIn(str(shared), (self.repo / "scripts/lanes.py").read_text())
+        moved = self.pack.with_name("moved")
+        self.pack.rename(moved)
+        gone = run("lanes.py", "status")
+        self.assertEqual(gone.returncode, 1)
+        self.assertIn("reinstall", gone.stderr)
+        moved.rename(self.pack)
+
+    def test_shim_mode_needs_a_clean_local_pack(self):
+        subprocess.run(["git", "-C", str(self.pack), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.pack), "add", "-A"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.pack), "-c", "user.name=T", "-c", "user.email=t@e.invalid",
+             "commit", "-qm", "pack"], check=True,
+        )  # fmt: skip
+        fetched = self.install("--supervisor", "--shim", "--source", str(self.pack), ok=False)
+        self.assertIn("local clone", fetched.stderr)
+        (self.pack / "scripts/lanes.py").write_text("# an edit in progress\n")
+        failed = self.install("--supervisor", "--shim", ok=False)
+        self.assertIn("uncommitted", failed.stderr)
+        self.assertFalse((self.repo / "scripts").exists())
+
     def test_all_installs_every_component(self):
         self.install("--all")
         self.assertEqual(

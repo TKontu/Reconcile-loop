@@ -155,7 +155,16 @@ extend a round forever. `run --set KEY=SECONDS` shortens any timer for a trial.
 
 The supervisor reads `.agent/config.toml`: `[project] default_branch` (default `main`) and an
 optional `[supervisor] permission_mode` (default `auto`). Unattended sessions cannot answer
-approval dialogs, so the mode must let a round run; the watchdog refuses any dialog left open.
+approval dialogs. Planners and `lanes.py start --agent` lanes start with the same flags from one
+table (`UNATTENDED` in `scripts/loop_models.py`): Claude `--permission-mode <mode>`, Codex
+`--approve-for-me`, agy `--mode auto --dangerously-skip-permissions`, opencode `--auto`. Claude's
+auto mode still asks after 3 blocked actions in a row or 20 in total, and for protected paths such
+as `.claude/`; the watchdog refuses a dialog left open for 5 minutes (`blocked_s`) and tells the
+planner to do it another way. Print-mode Claude lanes add `--permission-prompts none`, so nothing
+waits on a prompt. With `[supervisor] usage_url` (or `GQ_URL`, gpuqueue's address) set, the
+supervisor posts one row per round to that cloud-usage ledger: the planner's harness, model and
+tokens (Claude and Codex transcripts; agy and opencode keep no readable count). Lanes are not
+counted, and no cost is computed: subscription seats have no per-token price.
 Optional `[supervisor] lane_harnesses` lists executor harnesses in order of preference, with
 launch templates in `[supervisor.harness_commands]` (see `.agent/config.example.toml`). When it is
 set, the round prompt tells the planner to start each lane with the first available harness, to
@@ -194,9 +203,10 @@ Check each item before a long `up`:
    Codex's `-s workspace-write` sandbox needs unprivileged user namespaces (bwrap) and fails on
    hosts that block them; there use its approval-free mode (`--approve-for-me` in the example)
    inside the lane worktree instead.
-4. **Lane release.** Rounds run `scripts/lanes.py cleanup --go`; it closes a finished lane's idle
-   tabs before removing its worktree, so the tab's shell does not pin the tree, and holds tabs
-   outside a registered lane worktree. Nothing else to configure.
+4. **Lane release.** Rounds run `scripts/lanes.py cleanup --go`, and the supervisor runs it again
+   between rounds (only removals are logged), so a skipped cleanup leaves no worktrees behind. It
+   closes a finished lane's idle tabs before removing its worktree, so the tab's shell does not pin
+   the tree, and holds tabs outside a registered lane worktree. Nothing else to configure.
 5. **Stop controls.** Use `up --for <duration>` or `stop-after-round`; a halt names its cause in
    `HALT` and on the dashboard. Expect a halt when the same cause survives two diagnosing rounds:
    a round that ends `continue` without advancing the default branch does not reset the count.
@@ -260,7 +270,9 @@ python3 $S clear-halt             # also clears stop flags and any deadline
 ```
 
 The dashboard shows state, time limit, lanes, items owed by the operator and a scrollable news feed
-(`j`/`k`); `s` toggles stop-after-round and `q` closes only the view. The orchestrator fills the feed
+(`j`/`k`); `s` toggles stop-after-round and `q` closes only the view. It refreshes every 3 s
+while the loop moves, every 15 s after a quiet minute and every 60 s after ten; while halted it does
+not poll at all and redraws on a key. The orchestrator fills the feed
 with `note` (at most 140 characters). A restarted supervisor adopts the open round rather than
 starting another. `run` refuses if another Claude session is working in the checkout
 (`--allow-other` overrides), if `HALT` exists, or if another supervisor holds the lock. The

@@ -38,6 +38,7 @@ import argparse
 import fnmatch
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -47,7 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("ROUND_SUPERVISOR_ROOT", Path(__file__).resolve().parents[1]))
 ALWAYS = (".agent/config.toml", ".claude/*", "scripts/merge_guard.py")
 METHODS = ("merge", "squash", "rebase")
 LEDGER = ROOT / ".agent-runs"

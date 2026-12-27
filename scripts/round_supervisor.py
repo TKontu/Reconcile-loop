@@ -48,6 +48,7 @@ import textwrap
 import time
 import tomllib
 import tty
+import urllib.request
 import uuid
 import zoneinfo
 from collections.abc import Callable, Sequence
@@ -102,9 +103,7 @@ LANE_PREFIX = NAMES["lane_prefix"]
 BRANCH = CONFIG.get("project", {}).get("default_branch", "main")
 # Unattended sessions cannot answer approval dialogs; `auto` lets the round run. Set
 # [supervisor] permission_mode in .agent/config.toml to choose another mode.
-PERMISSION_ARGS = (
-    "--permission-mode", CONFIG.get("supervisor", {}).get("permission_mode", "auto"),
-)  # fmt: skip
+PERMISSION_MODE = str(CONFIG.get("supervisor", {}).get("permission_mode") or "auto")
 PLANNER_KINDS = ("claude", "codex", "opencode", "agy")
 
 
@@ -135,27 +134,28 @@ def planner_arguments(
     if kind not in PLANNER_KINDS:
         raise ValueError(f"unsupported planner harness: {kind}")
     if kind == "claude":
-        args = ["--session-id", session, "-n", f"round-{round_no}", *PERMISSION_ARGS]
+        args = ["--session-id", session, "-n", f"round-{round_no}"]
+        args += loop_models.unattended_args(kind, PERMISSION_MODE)
         if model:
             args += ["--model", model]
         if effort:
             args += ["--effort", effort]
         return [*args, *extra]
     if kind == "agy":
-        args = ["--mode", "auto", "--dangerously-skip-permissions"]
+        args = loop_models.unattended_args(kind)
         if model:
             args += ["--model", model]
         if effort:
             args += ["--effort", effort]
         return [*args, *extra]
     if kind == "codex":
-        args = ["--approve-for-me"]
+        args = loop_models.unattended_args(kind)
         if model:
             args += ["--model", model]
         if effort:
             args += ["-c", f"model_reasoning_effort={json.dumps(effort)}"]
         return [*args, *extra]
-    args = ["--auto"]
+    args = loop_models.unattended_args(kind)
     if model:
         args += ["-m", model]
     return [*args, *extra]
@@ -171,8 +171,15 @@ RESET_AT_RE = re.compile(
     re.I,
 )
 MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
-SELF = Path(__file__).resolve()
-LANES = SELF.with_name("lanes.py")
+LANES = Path(__file__).resolve().with_name("lanes.py")
+SCRIPT = Path(__file__).name
+
+
+def entry(name: str) -> Path:
+    """The project's own scripts/<name> when present (a shared install puts a shim there), else the
+    file beside this one. Prompts and launches name it, so they always run against this project."""
+    local = ROOT / "scripts" / name
+    return local if local.is_file() else Path(__file__).resolve().with_name(name)
 
 ROUND_PROMPT = """You are the orchestrator of supervised round {round}, in a fresh session.
 Run /takeoff (.agent/commands/takeoff.md) for orientation, then (overriding its "stop") run exactly
@@ -385,7 +392,7 @@ class Config:
     silence_s: int = 45 * 60  # above the 25-minute heartbeat
     no_progress_s: int = 3 * 3600
     nudge_gap_s: int = 45 * 60
-    blocked_s: int = 30 * 60
+    blocked_s: int = 5 * 60  # nobody answers a dialog in an unattended round
     settle_s: int = 10 * 60
     round_cap_s: int = 12 * 3600
     limit_max_s: int = 6 * 3600  # a limit notice that names no reset time
@@ -864,7 +871,9 @@ class Supervisor:
                 model=self.planner_model,
                 effort=self.planner_effort,
             )
-        text = self.prompt.format(round=round_no, script=SELF, lane_prefix=LANE_PREFIX, lanes=LANES)
+        text = self.prompt.format(
+            round=round_no, script=entry(SCRIPT), lane_prefix=LANE_PREFIX, lanes=entry("lanes.py")
+        )
         text += harness_rules(CONFIG)
         if self.t.diagnosing:
             text = DIAGNOSE_PROMPT.format(reason=self.t.diagnose_reason) + text
@@ -891,6 +900,43 @@ class Supervisor:
                          **{key: cur[key] for key in KEPT_ACROSS_RESTART if key in cur})  # fmt: skip
         log(f"adopted round {cur['round']} session={self.session}")
         return True
+
+    def release_lanes(self) -> None:
+        """Release finished lanes between rounds in code, not only when a round remembers to.
+
+        lanes.py cleanup holds anything uncertain (carried, running, open PR, dirty, unpushed, busy,
+        raw data); only what it actually removed or closed is logged.
+        """
+        mod = _lanes_module()
+        if mod is None:
+            return
+        try:
+            loop_models.track_lanes(STATE / "models_audit.json", ROOT)  # the audit reads lane logs
+            report = mod.cleanup(root=ROOT, go=True)
+        except Exception as exc:  # noqa: BLE001 - housekeeping never stops the loop
+            log(f"lane cleanup failed: {exc!r}")
+            return
+        for line in report:
+            if line.startswith(("removed ", "closed tab ")):
+                log(f"lane cleanup: {line}")
+
+    def log_usage(self) -> None:
+        """One row per round in gpuqueue's cloud-usage ledger (POST <GQ_URL>/usage/cloud), when
+        [supervisor] usage_url or GQ_URL names one. Tokens only: seats have no per-token price."""
+        base = os.environ.get("GQ_URL", "").rstrip("/")
+        url = CONFIG.get("supervisor", {}).get("usage_url") or (base and f"{base}/usage/cloud")
+        if not url:
+            return
+        try:
+            use = loop_models.round_usage(self.planner, ROOT, self.session, self.t.started)
+            row = {"project": NAMES["slug"], "provider": self.planner, "unit": "tokens",
+                   "sku": use["model"] or self.planner_model, "units": use["tokens"],
+                   "note": f"round {self.t.round} planner; {use['detail']}"}  # fmt: skip
+            headers = {"Content-Type": "application/json"}
+            request = urllib.request.Request(url, json.dumps(row).encode(), headers, method="POST")
+            urllib.request.urlopen(request, timeout=5).close()
+        except Exception as exc:  # noqa: BLE001 - accounting never stops the loop
+            log(f"usage log failed: {exc!r}")
 
     def end_session(self) -> None:
         """Exit gracefully so the transcript flushes; then close only the tab we created."""
@@ -1093,6 +1139,8 @@ class Supervisor:
             wake = wait_of(sentinel, now) if sentinel and sentinel.get("wake_on") else None
             self.end_session()
             self.audit_models(now)
+            self.release_lanes()
+            self.log_usage()
             sha = main_sha(self.herdr.run)
             breaker = after_round(
                 self.cfg, self.t, recycled=action.kind == "recycle", main_sha=sha,
@@ -1415,6 +1463,8 @@ def render(view: dict[str, Any], width: int, rows: int, offset: int) -> list[str
     keys = (
         f"j/k scroll ({offset + len(shown)}/{len(feed)})   s stop after round on/off   q quit view"
     )
+    if view.get("paused"):
+        keys = "paused while halted: any key refreshes   " + keys
     return [*top, *shown, *[""] * (room - len(shown)), _paint(keys, "2")]
 
 
@@ -1473,20 +1523,42 @@ def gather_view(herdr: Herdr) -> dict[str, Any]:
     }
 
 
-def watch(refresh_s: float = 3.0) -> int:
+def refresh_after(phase: str, quiet_s: float) -> float | None:
+    """Seconds until the dashboard refreshes: 3 while the loop moves, 15 after a quiet minute, 60
+    after ten. None while halted: only clear-halt changes that, so it waits for a key instead."""
+    if phase == "HALTED":
+        return None
+    return 3.0 if quiet_s < 60 else 15.0 if quiet_s < 600 else 60.0
+
+
+def view_signature(view: dict[str, Any]) -> tuple[Any, ...]:
+    """What a refresh can show changing; the clock alone is not a change."""
+    keys = ("phase", "round", "started", "deadline")
+    return (*(view[k] for k in keys), len(view["news"]), tuple(view["lanes"]))
+
+
+def watch() -> int:
     """The operator's dashboard; closing it never affects the loop."""
     herdr, offset, fd = Herdr(), 0, sys.stdin.fileno()
+    seen: tuple[Any, ...] | None = None
+    changed = time.time()
     saved = termios.tcgetattr(fd)
     tty.setcbreak(fd)
     sys.stdout.write("\x1b[?1049h\x1b[?25l")
     try:
         while True:
+            view = gather_view(herdr)
+            if (signature := view_signature(view)) != seen:
+                seen, changed = signature, time.time()
+            timeout = refresh_after(view["phase"][0], time.time() - changed)
+            view["paused"] = timeout is None
             size = shutil.get_terminal_size()
-            lines = render(gather_view(herdr), size.columns, size.lines, offset)
+            lines = render(view, size.columns, size.lines, offset)
             sys.stdout.write("\x1b[H\x1b[J" + "\n".join(lines))
             sys.stdout.flush()
-            if not select.select([fd], [], [], refresh_s)[0]:
+            if not select.select([fd], [], [], timeout)[0]:
                 continue
+            changed = time.time()  # someone is looking: refresh fast again
             key = os.read(fd, 1).decode(errors="ignore")
             if key == "q":
                 return 0
@@ -1510,7 +1582,7 @@ def watch(refresh_s: float = 3.0) -> int:
 def up(run_args: Sequence[str], herdr: Herdr | None = None) -> int:
     """One command: a round-loop tab with the supervisor on top and the dashboard below."""
     herdr = herdr or Herdr()
-    me = f"python3 {SELF}"
+    me = f"python3 {entry(SCRIPT)}"
     made = herdr._json(
         "tab", "create", *own_workspace(), "--cwd", str(ROOT), "--label", NAMES["loop_tab"],
         "--no-focus",
@@ -1564,7 +1636,7 @@ def complete(
         print("HANDOFF.md was not written this round; run handoff first", file=sys.stderr)
         return 1
     rc, out = run(
-        [sys.executable, str(SELF.parent / "round.py"), "check-handoff", str(handoff)], 120
+        [sys.executable, str(entry("round.py")), "check-handoff", str(handoff)], 120
     )
     if rc:
         print(f"HANDOFF.md is invalid:\n{out}", file=sys.stderr)
@@ -1634,7 +1706,7 @@ def dry_run(cfg: Config, planner: str = "", model: str = "") -> int:
         return 1
     print(f"root={ROOT}\nstate={STATE}\ntranscripts={PROJECT_LOGS} exists={PROJECT_LOGS.is_dir()}")
     print(f"config={dataclasses.asdict(cfg)}")
-    print(f"claude args={PERMISSION_ARGS}")
+    print(f"unattended args={loop_models.unattended_args(planner, PERMISSION_MODE)}")
     agents = Herdr().agents()
     print("named agents:", [a.get("name") for a in agents if a.get("name")])
     holder = next((a for a in agents if a.get("name") == AGENT), None)
@@ -1644,7 +1716,9 @@ def dry_run(cfg: Config, planner: str = "", model: str = "") -> int:
     )
     print("HALT present:", (STATE / "HALT").exists())
     print("fingerprint ok:", fingerprint() is not None)
-    first = ROUND_PROMPT.format(round=1, script=SELF, lane_prefix=LANE_PREFIX, lanes=LANES)
+    first = ROUND_PROMPT.format(
+        round=1, script=entry(SCRIPT), lane_prefix=LANE_PREFIX, lanes=entry("lanes.py")
+    )
     first += harness_rules(CONFIG)
     print("first prompt:\n" + first)
     return 0

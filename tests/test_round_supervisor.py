@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -365,6 +366,84 @@ class StateTests(unittest.TestCase):
             sup.begin_round(6)
         self.assertNotIn("DIAGNOSING ROUND", sent[1])
 
+    def test_finished_lanes_are_released_between_rounds_and_a_failure_never_stops_the_loop(self):
+        calls = []
+        report = ["removed /w/p-a1 (lane/a1)", "hold /w/p-a2 (lane/a2): open-pr"]
+        fake = types.SimpleNamespace(cleanup=lambda **kw: calls.append(kw) or report)
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        tracked = mock.patch.object(rs.loop_models, "track_lanes", lambda *_a: calls.append("tracked"))
+        with tracked, mock.patch.object(rs, "_lanes_module", lambda: fake):
+            sup.release_lanes()
+        self.assertEqual(calls[0], "tracked")  # the model audit reads lane transcripts first
+        self.assertTrue(calls[1]["go"])
+        logged = (self.tmp / "supervisor.log").read_text()
+        self.assertIn("removed /w/p-a1", logged)
+        self.assertNotIn("open-pr", logged)  # holds stay quiet; the round's own cleanup lists them
+        broken = types.SimpleNamespace(cleanup=mock.Mock(side_effect=RuntimeError("gh down")))
+        with tracked, mock.patch.object(rs, "_lanes_module", lambda: broken):
+            sup.release_lanes()
+        self.assertIn("lane cleanup failed: RuntimeError('gh down')", (self.tmp / "supervisor.log").read_text())
+        with tracked, mock.patch.object(rs, "_lanes_module", lambda: None):
+            sup.release_lanes()  # lanes.py is optional
+
+    def test_each_round_logs_one_cloud_usage_row_and_never_stops_on_it(self):
+        sent = []
+        use = {"model": "claude-opus-5-5", "tokens": 4321, "detail": "out 21"}
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        sup.t.round, sup.session = 7, "s"
+
+        def urlopen(request, timeout):
+            sent.append((request.full_url, json.loads(request.data), timeout))
+            return io.BytesIO(b"{}")
+
+        with (
+            mock.patch.object(rs.loop_models, "round_usage", lambda *_a: use),
+            mock.patch.object(rs.urllib.request, "urlopen", urlopen),
+            mock.patch.dict(os.environ, {"GQ_URL": ""}),
+        ):
+            sup.log_usage()  # no ledger named: nothing is sent
+            with mock.patch.dict(os.environ, {"GQ_URL": "http://gq:8800/"}):
+                sup.log_usage()
+        url, row, _ = sent[0]
+        self.assertEqual((len(sent), url), (1, "http://gq:8800/usage/cloud"))
+        self.assertEqual(row["provider"], sup.planner)
+        self.assertEqual((row["sku"], row["units"], row["unit"]), ("claude-opus-5-5", 4321, "tokens"))
+        self.assertIn("round 7", row["note"])
+        self.assertNotIn("cost", row)  # subscription seats: the loop knows no per-token price
+        down = mock.Mock(side_effect=OSError("refused"))
+        with (
+            mock.patch.object(rs.loop_models, "round_usage", lambda *_a: use),
+            mock.patch.object(rs.urllib.request, "urlopen", down),
+            mock.patch.dict(os.environ, {"GQ_URL": "http://gq:8800"}),
+        ):
+            sup.log_usage()
+        self.assertIn("usage log failed", (self.tmp / "supervisor.log").read_text())
+
+    def test_a_finished_round_releases_lanes_before_the_next_one_starts(self):
+        order = []
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        sup.refresh_progress = sup.check_dead_lanes = lambda _now: None
+        sup.observe = lambda _now: None
+        sup.end_session = lambda: order.append("end")
+        sup.audit_models = lambda _now: None
+        sup.release_lanes = lambda: order.append("release")
+        sup.log_usage = lambda: order.append("usage")
+        sup.begin_round = lambda n: order.append(f"begin {n}")
+        with (
+            mock.patch.object(rs, "decide", lambda *_a: rs.Action("next", "complete")),
+            mock.patch.object(rs, "main_sha", lambda _r: "a"),
+            mock.patch.object(rs.time, "sleep"),
+        ):
+            self.assertTrue(sup.step())
+        self.assertEqual(order, ["end", "release", "usage", f"begin {sup.t.round + 1}"])
+
+    def test_prompts_and_launches_name_the_projects_own_entry_points(self):
+        sibling = Path(rs.__file__).resolve().with_name("lanes.py")
+        self.assertEqual(rs.entry("lanes.py"), sibling)  # a plain copy: the same file
+        (self.tmp / "scripts").mkdir()
+        (self.tmp / "scripts/lanes.py").write_text("# shim\n")
+        self.assertEqual(rs.entry("lanes.py"), self.tmp / "scripts/lanes.py")  # a shared copy
+
     def quiet_supervisor(self, herdr):
         """A supervisor in round 3 whose planner has written nothing since the round began."""
         sup = rs.Supervisor(CFG, (), herdr)
@@ -722,7 +801,7 @@ class HerdrTests(unittest.TestCase):
 
         sup = rs.Supervisor(CFG, ("--verbose",), rs.Herdr(record))
         sup.herdr.start("p9", "uuid", 1, sup.extra)
-        self.assertEqual(calls[0][-3:], [*rs.PERMISSION_ARGS, "--verbose"])
+        self.assertEqual(calls[0][-3:], ["--permission-mode", rs.PERMISSION_MODE, "--verbose"])
 
     def test_the_orchestrator_tab_inherits_the_supervised_root(self):
         calls = []
@@ -909,6 +988,52 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("RUNNING", scrolled)
         self.assertIn("item 30", scrolled)
         self.assertNotIn("item 0 ", scrolled)
+
+    def test_the_dashboard_backs_off_while_nothing_moves_and_pauses_when_halted(self):
+        self.assertEqual(rs.refresh_after("RUNNING", 0), 3.0)
+        self.assertEqual(rs.refresh_after("RUNNING", 120), 15.0)
+        self.assertEqual(rs.refresh_after("SUPERVISOR DOWN", 900), 60.0)
+        self.assertIsNone(rs.refresh_after("HALTED", 0))  # nothing moves until clear-halt
+
+    def test_only_a_change_in_the_loop_resets_the_backoff(self):
+        news = [{"at": T0, "round": 3, "kind": "result", "text": "a", "ref": ""}]
+        view = self.view(news)
+        same = rs.view_signature(view)
+        self.assertEqual(same, rs.view_signature(dict(view, now=T0 + 500)))
+        self.assertNotEqual(same, rs.view_signature(dict(view, news=news * 2)))
+        self.assertNotEqual(same, rs.view_signature(dict(view, phase=("HALTED", "x"))))
+        self.assertNotEqual(same, rs.view_signature(dict(view, lanes=[])))
+
+    def test_a_paused_dashboard_says_so(self):
+        lines = rs.render(dict(self.view([]), phase=("HALTED", "r"), paused=True), 80, 24, 0)
+        self.assertIn("paused", lines[-1])
+
+    def test_watch_polls_less_while_idle_and_not_at_all_while_halted(self):
+        clock, timeouts = [T0], []
+        running = dict(self.view([]), now=T0)
+        views = iter([running, running, running, dict(running, phase=("HALTED", "r"))])
+
+        def fake_select(_r, _w, _x, timeout=None):
+            timeouts.append(timeout)
+            if timeout is None:
+                return [0], [], []
+            clock[0] += 400
+            return [], [], []
+
+        with (
+            mock.patch.object(rs, "gather_view", lambda _h: next(views)),
+            mock.patch.object(rs, "Herdr", lambda: None),
+            mock.patch.object(rs.select, "select", fake_select),
+            mock.patch.object(rs.os, "read", lambda _fd, _n: b"q"),
+            mock.patch.object(rs.time, "time", lambda: clock[0]),
+            mock.patch.object(rs.termios, "tcgetattr", lambda _fd: None),
+            mock.patch.object(rs.termios, "tcsetattr", lambda *_a: None),
+            mock.patch.object(rs.tty, "setcbreak", lambda _fd: None),
+            mock.patch.object(rs.sys, "stdin", mock.Mock(fileno=lambda: 0)),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(rs.watch(), 0)
+        self.assertEqual(timeouts, [3.0, 15.0, 60.0, None])
 
     def test_stage_is_shown_in_the_header_not_the_feed(self):
         stage = {"at": T0, "round": 3, "kind": "stage", "text": "merge-round", "ref": ""}
@@ -1100,6 +1225,17 @@ class RoleModelTests(unittest.TestCase):
 
 
 class PlannerHarnessTests(unittest.TestCase):
+    def test_every_planner_harness_starts_unattended_from_one_table(self):
+        for kind in rs.PLANNER_KINDS:
+            with self.subTest(kind=kind):
+                args = rs.planner_arguments(kind, "sid", 1, model="m")
+                flags = rs.loop_models.unattended_args(kind, rs.PERMISSION_MODE)
+                self.assertTrue(flags)
+                self.assertEqual(args[args.index(flags[0]) : args.index(flags[0]) + len(flags)], flags)
+
+    def test_an_unanswered_dialog_is_refused_after_five_minutes_not_thirty(self):
+        self.assertEqual(rs.Config().blocked_s, 5 * 60)
+
     def test_agy_planner_arguments(self):
         args = rs.planner_arguments("agy", "sid", 4, model="gemini", effort="high")
         self.assertIn("--mode", args)

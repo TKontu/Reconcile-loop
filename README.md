@@ -34,7 +34,9 @@ take only some. It never overwrites a file you already have: the pack's version 
 `*.pack-new` for you to merge. `.agent/pack.lock` records what was installed, so running the same
 command again updates unmodified files and leaves your edits alone. To read the script before
 running it, clone the repository and run `python3 path/to/Reconcile-loop/scripts/install.py . --all`.
-Copying the folders by hand works too.
+Copying the folders by hand works too. Running several projects? Add `--shim` when installing from a
+clean clone: the supervisor and merge-guard scripts become small shims that run that clone's copy,
+so the projects share one version instead of drifting into forks.
 
 Review and commit what it added, then open your agent in the project and run bootstrap:
 
