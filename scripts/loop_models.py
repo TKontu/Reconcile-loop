@@ -147,6 +147,31 @@ def launch_args(table: Table, harness: str, model: str, role: str = "increment")
     return args
 
 
+UNATTENDED = {  # one place: a planner and an agent lane both start this way, so neither waits on a
+    "claude": ["--permission-mode", "auto"],  # dialog nobody answers; [supervisor] permission_mode
+    "codex": ["--approve-for-me"],  # replaces Claude's mode
+    "agy": ["--mode", "auto", "--dangerously-skip-permissions"],
+    "opencode": ["--auto"],
+}
+
+
+def unattended_args(harness: str, permission_mode: str = "") -> list[str]:
+    """The flags that start this harness without approval dialogs."""
+    args = list(UNATTENDED[harness])
+    if harness == "claude" and permission_mode:
+        args[1] = permission_mode
+    return args
+
+
+def permission_mode(root: Path = ROOT) -> str:
+    """[supervisor] permission_mode for Claude sessions; auto when unset or unreadable."""
+    try:
+        config = tomllib.loads((root / ".agent" / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return "auto"
+    return str(config.get("supervisor", {}).get("permission_mode") or "auto")
+
+
 def _own_flags(args: Sequence[str]) -> list[str]:
     return list(args[: args.index("--")] if "--" in args else args)
 
@@ -276,6 +301,58 @@ def _claude_use(path: Path, since: float) -> Counter[str]:
         seen.add(reply)
         used[model] += 1
     return used
+
+
+def round_usage(harness: str, root: Path, session: str, since: float) -> dict[str, Any]:
+    """A planner session's tokens since 'since': {"model", "tokens", "detail"}.
+
+    Claude: the session's transcript and its subagents, each reply once at its final count. Codex:
+    sessions whose working directory is root. Others keep no count the loop can read: None.
+    """
+    used: Counter[str] = Counter()
+    if harness == "claude":
+        own = claude_logs(root)
+        replies: dict[Any, dict[str, Any]] = {}
+        for path in [own / f"{session}.jsonl", *(own / session).rglob("*.jsonl")]:
+            for row in _rows(path, '"usage"', since):
+                message = row.get("message")
+                if row.get("type") == "assistant" and isinstance(message, dict):
+                    if isinstance(message.get("usage"), dict):
+                        replies[message.get("id")] = message
+        parts: Counter[str] = Counter()
+        for message in replies.values():
+            used[str(message.get("model") or "")] += 1
+            for key, value in message["usage"].items():
+                if key.endswith("_tokens") and isinstance(value, int):
+                    parts[key] += value
+        names = (("input_tokens", "in"), ("cache_creation_input_tokens", "cache write"),
+                 ("cache_read_input_tokens", "cache read"), ("output_tokens", "out"))  # fmt: skip
+        detail = ", ".join(f"{label} {parts[key]}" for key, label in names)
+        return {"model": _top(used), "tokens": sum(parts.values()) if replies else None,
+                "detail": detail}  # fmt: skip
+    if harness == "codex":
+        total = None
+        for path in (Path.home() / ".codex" / "sessions").rglob("*.jsonl"):
+            if not _recent(path, since):
+                continue
+            mine, last = False, None
+            for row in _rows(path, '"', since):
+                payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+                if row.get("type") in ("session_meta", "turn_context"):
+                    mine = mine or payload.get("cwd") == str(root)
+                    if mine and payload.get("model"):
+                        used[str(payload["model"])] += 1
+                elif payload.get("type") == "token_count":
+                    info = payload.get("info") or {}
+                    last = (info.get("total_token_usage") or {}).get("total_tokens")
+            if mine and isinstance(last, int):
+                total = (total or 0) + last
+        return {"model": _top(used), "tokens": total, "detail": "total_tokens"}
+    return {"model": "", "tokens": None, "detail": f"{harness} keeps no token count the loop reads"}
+
+
+def _top(used: Counter[str]) -> str:
+    return next((m for m, _ in used.most_common() if m and not m.startswith("<")), "")
 
 
 def _is_consult(path: Path) -> bool:

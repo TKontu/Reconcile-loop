@@ -182,6 +182,19 @@ class StartTests(LaneTestCase):
         self.assertEqual(record["model"], "claude-haiku-5-5")
         self.assertIn("--role watch --model claude-haiku-5-5", record["resume_cmd"])
 
+    def test_an_agent_lane_starts_with_the_same_unattended_flags_as_a_planner(self):
+        self.table()
+        self.start(cmd=None, agent="claude", role="watch")
+        started = next(c for c in self.world.calls if c[1:3] == ["agent", "start"])
+        args = started[started.index("--") + 1 :]
+        self.assertEqual(args[:2], ["--permission-mode", "auto"])  # an interactive lane never asks
+        with (self.root / ".agent/config.toml").open("a") as fh:
+            fh.write('[supervisor]\npermission_mode = "dontAsk"\n')
+        self.world.calls.clear()
+        self.start(cmd=None, agent="claude", role="watch", lane="a2")
+        started = next(c for c in self.world.calls if c[1:3] == ["agent", "start"])
+        self.assertEqual(started[started.index("--") + 1 :][:2], ["--permission-mode", "dontAsk"])
+
     def test_an_agent_lane_without_a_listed_model_is_refused_before_any_tab(self):
         with self.assertRaisesRegex(lanes.LaneError, "name the model"):
             self.start(cmd=None, agent="claude")

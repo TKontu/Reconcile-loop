@@ -155,7 +155,16 @@ extend a round forever. `run --set KEY=SECONDS` shortens any timer for a trial.
 
 The supervisor reads `.agent/config.toml`: `[project] default_branch` (default `main`) and an
 optional `[supervisor] permission_mode` (default `auto`). Unattended sessions cannot answer
-approval dialogs, so the mode must let a round run; the watchdog refuses any dialog left open.
+approval dialogs. Planners and `lanes.py start --agent` lanes start with the same flags from one
+table (`UNATTENDED` in `scripts/loop_models.py`): Claude `--permission-mode <mode>`, Codex
+`--approve-for-me`, agy `--mode auto --dangerously-skip-permissions`, opencode `--auto`. Claude's
+auto mode still asks after 3 blocked actions in a row or 20 in total, and for protected paths such
+as `.claude/`; the watchdog refuses a dialog left open for 5 minutes (`blocked_s`) and tells the
+planner to do it another way. Print-mode Claude lanes add `--permission-prompts none`, so nothing
+waits on a prompt. With `[supervisor] usage_url` (or `GQ_URL`, gpuqueue's address) set, the
+supervisor posts one row per round to that cloud-usage ledger: the planner's harness, model and
+tokens (Claude and Codex transcripts; agy and opencode keep no readable count). Lanes are not
+counted, and no cost is computed: subscription seats have no per-token price.
 Optional `[supervisor] lane_harnesses` lists executor harnesses in order of preference, with
 launch templates in `[supervisor.harness_commands]` (see `.agent/config.example.toml`). When it is
 set, the round prompt tells the planner to start each lane with the first available harness, to

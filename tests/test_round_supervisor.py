@@ -386,6 +386,39 @@ class StateTests(unittest.TestCase):
         with tracked, mock.patch.object(rs, "_lanes_module", lambda: None):
             sup.release_lanes()  # lanes.py is optional
 
+    def test_each_round_logs_one_cloud_usage_row_and_never_stops_on_it(self):
+        sent = []
+        use = {"model": "claude-opus-5-5", "tokens": 4321, "detail": "out 21"}
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        sup.t.round, sup.session = 7, "s"
+
+        def urlopen(request, timeout):
+            sent.append((request.full_url, json.loads(request.data), timeout))
+            return io.BytesIO(b"{}")
+
+        with (
+            mock.patch.object(rs.loop_models, "round_usage", lambda *_a: use),
+            mock.patch.object(rs.urllib.request, "urlopen", urlopen),
+            mock.patch.dict(os.environ, {"GQ_URL": ""}),
+        ):
+            sup.log_usage()  # no ledger named: nothing is sent
+            with mock.patch.dict(os.environ, {"GQ_URL": "http://gq:8800/"}):
+                sup.log_usage()
+        url, row, _ = sent[0]
+        self.assertEqual((len(sent), url), (1, "http://gq:8800/usage/cloud"))
+        self.assertEqual(row["provider"], sup.planner)
+        self.assertEqual((row["sku"], row["units"], row["unit"]), ("claude-opus-5-5", 4321, "tokens"))
+        self.assertIn("round 7", row["note"])
+        self.assertNotIn("cost", row)  # subscription seats: the loop knows no per-token price
+        down = mock.Mock(side_effect=OSError("refused"))
+        with (
+            mock.patch.object(rs.loop_models, "round_usage", lambda *_a: use),
+            mock.patch.object(rs.urllib.request, "urlopen", down),
+            mock.patch.dict(os.environ, {"GQ_URL": "http://gq:8800"}),
+        ):
+            sup.log_usage()
+        self.assertIn("usage log failed", (self.tmp / "supervisor.log").read_text())
+
     def test_a_finished_round_releases_lanes_before_the_next_one_starts(self):
         order = []
         sup = rs.Supervisor(CFG, (), FakeHerdr([]))
@@ -394,6 +427,7 @@ class StateTests(unittest.TestCase):
         sup.end_session = lambda: order.append("end")
         sup.audit_models = lambda _now: None
         sup.release_lanes = lambda: order.append("release")
+        sup.log_usage = lambda: order.append("usage")
         sup.begin_round = lambda n: order.append(f"begin {n}")
         with (
             mock.patch.object(rs, "decide", lambda *_a: rs.Action("next", "complete")),
@@ -401,7 +435,7 @@ class StateTests(unittest.TestCase):
             mock.patch.object(rs.time, "sleep"),
         ):
             self.assertTrue(sup.step())
-        self.assertEqual(order, ["end", "release", f"begin {sup.t.round + 1}"])
+        self.assertEqual(order, ["end", "release", "usage", f"begin {sup.t.round + 1}"])
 
     def test_prompts_and_launches_name_the_projects_own_entry_points(self):
         sibling = Path(rs.__file__).resolve().with_name("lanes.py")
@@ -767,7 +801,7 @@ class HerdrTests(unittest.TestCase):
 
         sup = rs.Supervisor(CFG, ("--verbose",), rs.Herdr(record))
         sup.herdr.start("p9", "uuid", 1, sup.extra)
-        self.assertEqual(calls[0][-3:], [*rs.PERMISSION_ARGS, "--verbose"])
+        self.assertEqual(calls[0][-3:], ["--permission-mode", rs.PERMISSION_MODE, "--verbose"])
 
     def test_the_orchestrator_tab_inherits_the_supervised_root(self):
         calls = []
@@ -1191,6 +1225,17 @@ class RoleModelTests(unittest.TestCase):
 
 
 class PlannerHarnessTests(unittest.TestCase):
+    def test_every_planner_harness_starts_unattended_from_one_table(self):
+        for kind in rs.PLANNER_KINDS:
+            with self.subTest(kind=kind):
+                args = rs.planner_arguments(kind, "sid", 1, model="m")
+                flags = rs.loop_models.unattended_args(kind, rs.PERMISSION_MODE)
+                self.assertTrue(flags)
+                self.assertEqual(args[args.index(flags[0]) : args.index(flags[0]) + len(flags)], flags)
+
+    def test_an_unanswered_dialog_is_refused_after_five_minutes_not_thirty(self):
+        self.assertEqual(rs.Config().blocked_s, 5 * 60)
+
     def test_agy_planner_arguments(self):
         args = rs.planner_arguments("agy", "sid", 4, model="gemini", effort="high")
         self.assertIn("--mode", args)

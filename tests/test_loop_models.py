@@ -150,6 +150,74 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(argv[-1], "explain --model fable")
 
 
+class UnattendedTests(unittest.TestCase):
+    def test_every_harness_has_flags_that_never_wait_on_a_dialog(self):
+        self.assertEqual(set(lm.UNATTENDED), set(lm.HARNESSES))
+        self.assertEqual(lm.unattended_args("claude"), ["--permission-mode", "auto"])
+        self.assertEqual(lm.unattended_args("claude", "dontAsk"), ["--permission-mode", "dontAsk"])
+        self.assertEqual(lm.unattended_args("agy", "dontAsk"), lm.UNATTENDED["agy"])  # Claude's only
+
+    def test_the_mode_is_read_from_the_projects_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(lm.permission_mode(root), "auto")  # no config
+            (root / ".agent").mkdir()
+            (root / ".agent/config.toml").write_text('[supervisor]\npermission_mode = "dontAsk"\n')
+            self.assertEqual(lm.permission_mode(root), "dontAsk")
+            (root / ".agent/config.toml").write_text("not toml [")
+            self.assertEqual(lm.permission_mode(root), "auto")
+
+
+class RoundUsageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home, self.root = Path(tmp.name), Path(tmp.name) / "repo"
+        patcher = mock.patch.object(lm.Path, "home", lambda: self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def write(path, rows):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_a_claude_round_counts_each_reply_once_with_its_subagents(self):
+        def reply(rid, model, out):
+            usage = {"input_tokens": 1, "cache_creation_input_tokens": 10,
+                     "cache_read_input_tokens": 100, "output_tokens": out}  # fmt: skip
+            return {"type": "assistant", "timestamp": "2026-12-27T08:00:00Z",
+                    "message": {"id": rid, "model": model, "usage": usage}}  # fmt: skip
+
+        own = lm.claude_logs(self.root)
+        self.write(own / "s1.jsonl", [reply("r1", "opus", 5), reply("r1", "opus", 7), reply("r2", "opus", 3)])
+        self.write(own / "s1/subagents/a.jsonl", [reply("r3", "haiku", 1)])
+        self.write(own / "other.jsonl", [reply("r9", "opus", 1000)])  # the operator's own session
+        use = lm.round_usage("claude", self.root, "s1", 0.0)
+        self.assertEqual(use["model"], "opus")
+        self.assertEqual(use["tokens"], 3 * 111 + 7 + 3 + 1)  # r1 once, at its final count
+        self.assertIn("cache read 300", use["detail"])
+
+    def test_a_codex_round_reads_the_planners_own_session_by_working_directory(self):
+        def session(cwd, total):
+            return [
+                {"timestamp": "2026-12-27T08:00:00Z", "type": "session_meta", "payload": {"cwd": cwd}},
+                {"timestamp": "2026-12-27T08:00:01Z", "type": "turn_context",
+                 "payload": {"cwd": cwd, "model": "gpt-x"}},
+                {"timestamp": "2026-12-27T08:00:02Z", "type": "event_msg", "payload": {
+                    "type": "token_count", "info": {"total_token_usage": {"total_tokens": total}}}},
+            ]  # fmt: skip
+
+        sessions = self.home / ".codex/sessions/2026/12/27"
+        self.write(sessions / "planner.jsonl", session(str(self.root), 1234))
+        self.write(sessions / "lane.jsonl", session(str(self.root) + "-a1", 99))
+        use = lm.round_usage("codex", self.root, "", 0.0)
+        self.assertEqual((use["model"], use["tokens"]), ("gpt-x", 1234))
+
+    def test_a_harness_without_a_readable_count_reports_none(self):
+        self.assertIsNone(lm.round_usage("agy", self.root, "s", 0.0)["tokens"])
+
+
 class AuditTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
