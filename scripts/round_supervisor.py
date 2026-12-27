@@ -48,6 +48,7 @@ import textwrap
 import time
 import tomllib
 import tty
+import urllib.request
 import uuid
 import zoneinfo
 from collections.abc import Callable, Sequence
@@ -102,9 +103,7 @@ LANE_PREFIX = NAMES["lane_prefix"]
 BRANCH = CONFIG.get("project", {}).get("default_branch", "main")
 # Unattended sessions cannot answer approval dialogs; `auto` lets the round run. Set
 # [supervisor] permission_mode in .agent/config.toml to choose another mode.
-PERMISSION_ARGS = (
-    "--permission-mode", CONFIG.get("supervisor", {}).get("permission_mode", "auto"),
-)  # fmt: skip
+PERMISSION_MODE = str(CONFIG.get("supervisor", {}).get("permission_mode") or "auto")
 PLANNER_KINDS = ("claude", "codex", "opencode", "agy")
 
 
@@ -135,27 +134,28 @@ def planner_arguments(
     if kind not in PLANNER_KINDS:
         raise ValueError(f"unsupported planner harness: {kind}")
     if kind == "claude":
-        args = ["--session-id", session, "-n", f"round-{round_no}", *PERMISSION_ARGS]
+        args = ["--session-id", session, "-n", f"round-{round_no}"]
+        args += loop_models.unattended_args(kind, PERMISSION_MODE)
         if model:
             args += ["--model", model]
         if effort:
             args += ["--effort", effort]
         return [*args, *extra]
     if kind == "agy":
-        args = ["--mode", "auto", "--dangerously-skip-permissions"]
+        args = loop_models.unattended_args(kind)
         if model:
             args += ["--model", model]
         if effort:
             args += ["--effort", effort]
         return [*args, *extra]
     if kind == "codex":
-        args = ["--approve-for-me"]
+        args = loop_models.unattended_args(kind)
         if model:
             args += ["--model", model]
         if effort:
             args += ["-c", f"model_reasoning_effort={json.dumps(effort)}"]
         return [*args, *extra]
-    args = ["--auto"]
+    args = loop_models.unattended_args(kind)
     if model:
         args += ["-m", model]
     return [*args, *extra]
@@ -392,7 +392,7 @@ class Config:
     silence_s: int = 45 * 60  # above the 25-minute heartbeat
     no_progress_s: int = 3 * 3600
     nudge_gap_s: int = 45 * 60
-    blocked_s: int = 30 * 60
+    blocked_s: int = 5 * 60  # nobody answers a dialog in an unattended round
     settle_s: int = 10 * 60
     round_cap_s: int = 12 * 3600
     limit_max_s: int = 6 * 3600  # a limit notice that names no reset time
@@ -920,6 +920,24 @@ class Supervisor:
             if line.startswith(("removed ", "closed tab ")):
                 log(f"lane cleanup: {line}")
 
+    def log_usage(self) -> None:
+        """One row per round in gpuqueue's cloud-usage ledger (POST <GQ_URL>/usage/cloud), when
+        [supervisor] usage_url or GQ_URL names one. Tokens only: seats have no per-token price."""
+        base = os.environ.get("GQ_URL", "").rstrip("/")
+        url = CONFIG.get("supervisor", {}).get("usage_url") or (base and f"{base}/usage/cloud")
+        if not url:
+            return
+        try:
+            use = loop_models.round_usage(self.planner, ROOT, self.session, self.t.started)
+            row = {"project": NAMES["slug"], "provider": self.planner, "unit": "tokens",
+                   "sku": use["model"] or self.planner_model, "units": use["tokens"],
+                   "note": f"round {self.t.round} planner; {use['detail']}"}  # fmt: skip
+            headers = {"Content-Type": "application/json"}
+            request = urllib.request.Request(url, json.dumps(row).encode(), headers, method="POST")
+            urllib.request.urlopen(request, timeout=5).close()
+        except Exception as exc:  # noqa: BLE001 - accounting never stops the loop
+            log(f"usage log failed: {exc!r}")
+
     def end_session(self) -> None:
         """Exit gracefully so the transcript flushes; then close only the tab we created."""
         if self.herdr.agent() is not None:
@@ -1122,6 +1140,7 @@ class Supervisor:
             self.end_session()
             self.audit_models(now)
             self.release_lanes()
+            self.log_usage()
             sha = main_sha(self.herdr.run)
             breaker = after_round(
                 self.cfg, self.t, recycled=action.kind == "recycle", main_sha=sha,
@@ -1687,7 +1706,7 @@ def dry_run(cfg: Config, planner: str = "", model: str = "") -> int:
         return 1
     print(f"root={ROOT}\nstate={STATE}\ntranscripts={PROJECT_LOGS} exists={PROJECT_LOGS.is_dir()}")
     print(f"config={dataclasses.asdict(cfg)}")
-    print(f"claude args={PERMISSION_ARGS}")
+    print(f"unattended args={loop_models.unattended_args(planner, PERMISSION_MODE)}")
     agents = Herdr().agents()
     print("named agents:", [a.get("name") for a in agents if a.get("name")])
     holder = next((a for a in agents if a.get("name") == AGENT), None)

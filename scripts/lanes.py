@@ -310,7 +310,8 @@ def start(
         table = models.load_table(root)
         if agent is not None:
             model = models.resolve(table, agent, role, model)
-            agent_args = models.launch_args(table, agent, model)
+            mode = models.permission_mode(root)
+            agent_args = [*models.unattended_args(agent, mode), *models.launch_args(table, agent, model)]
     except models.ModelError as exc:
         raise LaneError(str(exc)) from exc
     if herdr:
