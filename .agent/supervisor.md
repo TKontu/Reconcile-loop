@@ -187,12 +187,11 @@ focused one, and `run` refuses without that variable. `ROUND_SUPERVISOR_ROOT` po
 The watchdog never approves a dialog, so every action a round needs must already be allowed.
 Check each item before a long `up`:
 
-1. **Merge delegation.** Either keep merges with the operator (approved PRs are parked as owed),
-   or delegate them: set `[policy] merge_authority` as in the commented example in
-   `.agent/config.example.toml`, so the planner merges only through `scripts/merge_guard.py`, and
-   deny raw `gh pr merge` in your agent settings. The guard leaves operator-owned paths to you;
-   keep those to the permission rules, the guard itself and any gate or verdict records your
-   project keeps (`[merge_guard] operator_paths`).
+1. **Merge delegation.** The example `[policy] merge_authority` in `.agent/config.example.toml`
+   lets the planner merge through `scripts/merge_guard.py` from round 1; deny raw `gh pr merge` in
+   your agent settings. The guard leaves `.agent/config.toml`, `.claude/*` and itself to you, plus
+   any `[merge_guard] operator_paths` (default `[]`). To keep merges with the operator instead,
+   use the commented alternative; approved PRs are then parked as owed.
 2. **Allow rules.** Add the commands rounds and lanes run to your local agent settings yourself;
    [`templates/settings.local.example.json`](../templates/settings.local.example.json) is an
    example to merge into `.claude/settings.local.json`. Agents cannot add permission rules for

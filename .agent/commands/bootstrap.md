@@ -7,13 +7,11 @@ Input: project repository and its architecture, README and backlog.
 1. Inspect existing instructions, files, Git status and verification tools. Preserve user changes.
 2. Install the pack with its `scripts/install.py` (see the pack's README), or copy by hand. After the
    installer, merge every `*.pack-new` file it reports into the project's version, then delete it.
-   Copy or merge `.agent/commands/`, `.agent/config.example.toml`, `scripts/round.py`, `templates/`
+   Copy or merge `.agent/commands/`, `.agent/config.example.toml`, `scripts/round.py`, `scripts/merge_guard.py`, `templates/`
    and `SPEC.md`, plus `examples/one-round.md` for its linked walkthrough. Optionally install `.agents/skills/` (the router, named command skills and helper skills), the `.claude/commands/`
    wrappers and `.claude/agents/` subagents. They reference the same procedures.
    `scripts/round_supervisor.py`, `scripts/lanes.py` and `scripts/loop_models.py` with `.agent/supervisor.md` are a further
-   option for unattended rounds; `scripts/merge_guard.py` is an optional merge path for delegated
-   merge authority.
-   Nothing else depends on them. Preserve these relative paths and retain the
+   option for unattended rounds. Nothing else depends on them. Preserve these relative paths and retain the
    pack’s MIT notice with copied materials; do not replace an existing project’s license.
 3. Merge [the project contract](../../templates/AGENTS.md) into the target AGENTS.md; do not copy
    the pattern library's contributor contract. Adapt `.agent/config.example.toml` into

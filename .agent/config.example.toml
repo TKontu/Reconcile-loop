@@ -12,18 +12,17 @@ command = ["python3", "-m", "unittest", "discover", "-s", "tests"]
 environment = "offline; no mutable services"
 
 [policy]
-merge_authority = "designated reviewer/operator; executor never self-merges"
-# Point to existing policy/runbooks when this short description is insufficient.
-# Example of a standing delegation for unattended rounds (see .agent/supervisor.md):
-# merge_authority = """planner, through python3 scripts/merge_guard.py only (raw gh pr merge is
-# denied); PRs touching the permission rules, the guard itself or gate/verdict records stay with
-# the operator"""
+merge_authority = """planner, from round 1, through python3 scripts/merge_guard.py only (deny raw
+gh pr merge) after independent review; routine PRs and tactical detours that serve the plan merge
+without the operator, who decides only a PR that reverses the plan, drifts from the end vision or
+touches .agent/config.toml, .claude/* or scripts/merge_guard.py"""
+# To keep every merge with the operator:
+# merge_authority = "designated reviewer/operator; executor never self-merges"
 
-# Optional: only read by scripts/merge_guard.py, a merge path for delegated merge authority.
-# [merge_guard]
+# Read by scripts/merge_guard.py.
+[merge_guard]
+operator_paths = []   # extra locked paths; .agent/config.toml, .claude/* and the guard: always
 # method = "squash"                       # merge (default), squash or rebase
-# operator_paths = ["docs/decisions/*"]   # default: [project] architecture and decisions
-#                                         # .agent/config.toml, .claude/* and the guard: always
 # require_result = true                   # a passing local-gate result at the reviewed head
 # gate = ["unittest"]                     # strings that result's check commands must contain
 # record_paths = ["docs/runs/*"]          # records-only PRs may pass on round.py reconcile-result

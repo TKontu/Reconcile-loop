@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/TKontu/Reconcile-loop/main/scripts/
 ```
 
 The installer fetches the pack (add `--ref vX.Y.Z` to pin a release) and copies the core files. `--all`
-adds every optional part; pick `--claude`, `--codex`, `--supervisor` or `--merge-guard` instead to
+adds every optional part; pick `--claude`, `--codex` or `--supervisor` instead to
 take only some. It never overwrites a file you already have: the pack's version goes beside it as
 `*.pack-new` for you to merge. `.agent/pack.lock` records what was installed, so running the same
 command again updates unmodified files and leaves your edits alone. To read the script before
@@ -67,9 +67,10 @@ shows a full round with commands.
 
 Optional helpers: [status](.agent/commands/status.md) reports on the backlog without changing anything,
 and [pr-verdict](.agent/commands/pr-verdict.md) gives an advisory review of one PR.
-[`scripts/merge_guard.py`](scripts/merge_guard.py) merges one reviewed PR only at its reviewed head
-and leaves operator-owned paths to the operator; deny raw `gh pr merge` in your agent settings to
-make it the only merge path for a planner with delegated merge authority. Claude Code also
+[`scripts/merge_guard.py`](scripts/merge_guard.py), part of the core, is the default merge path: from
+round 1 the planner merges reviewed PRs through it, only at the reviewed head, and it leaves
+`.agent/config.toml`, `.claude/*` and itself to the operator; deny raw `gh pr merge` in your agent
+settings so it stays the only merge path. Claude Code also
 gets three subagents (review-lens, ci-watcher, quick-fixer), whose Codex skills read the same files
 under `.claude/agents/`, so copy that folder for Codex too, and `fable-consult`, a deliberate
 one-question consultation that nothing in the workflow starts.

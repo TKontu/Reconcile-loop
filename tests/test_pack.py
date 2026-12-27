@@ -30,6 +30,12 @@ class PackTests(unittest.TestCase):
         result = json.loads((ROOT / "templates/result.json").read_text())
         self.assertEqual(result["checks"][0]["status"], "unavailable")
 
+    def test_spec_and_merge_round_state_when_the_operator_is_needed(self):
+        for doc in ("SPEC.md", ".agent/commands/merge-round.md"):
+            text = " ".join((ROOT / doc).read_text().split())
+            for phrase in ("from round 1", "reverses the plan", "end vision", "scripts/merge_guard.py"):
+                self.assertIn(phrase, text, doc)
+
 
 if __name__ == "__main__":
     unittest.main()
