@@ -91,11 +91,21 @@ python3 $L cleanup           # dry run; --go acts
   driver never exits, so a finished lane does not keep rounds waiting. A `--cmd` lane that exits 0
   with a usage-limit notice near the end of `runner.log` reads `blocked`, not `done`: agy exits 0
   when its quota is out.
+- `lanes.py worktree <lane> --branch <branch> [--from <ref>]` creates a lane worktree and prints its
+  path. When the checkout sits on a network file system (NFS, CIFS, 9p, sshfs, Ceph, Gluster) the
+  worktree goes to `~/lanes/<slug>/<lane>` on local disk (unless the home directory is itself on a
+  network share); otherwise beside the checkout as
+  `<repo>-<lane>`. `[supervisor] lane_root` overrides both (`"sibling"` keeps the old place). On
+  the dev server, with `/work` on an NFS share of hard disks, a fresh particlesimulation checkout
+  took 82 s locally against 1391 s on `/work`, a cold `cargo test --no-run` 64 to 97 s against 405
+  to 516 s, and `git status` 0.2 to 0.4 s against 2.2 s. The objects stay in the main checkout's
+  `.git`, so branches and PRs work as before. Copy anything a review page or another project reads
+  (the review hub serves only `/work`) under the main checkout.
 - `cleanup --go` runs after `/merge-round` and before `/handoff`. It closes a lane tab only when
   every pane in it is settled, the lane is not carried in `HANDOFF.md`, its record (if any) is
   `done` or `recorded`, and its worktree is finished or gone. A tab carried by name protects its
   worktree as well. It then removes, with plain `git worktree remove`, each lane worktree (a
-  sibling `<repo>-...` path or a recorded lane cwd) whose newest PR is merged or closed and none is
+  sibling `<repo>-...` path, a path under the lane root or a recorded lane cwd) whose newest PR is merged or closed and none is
   open. It holds and reports anything carried, dirty, unpushed, busy, without a PR or still live,
   and a tree holding non-empty ignored data (`raw-store`), which `git worktree remove` would
   delete; the hold names the path and its size, so it can be moved out before the next sweep.

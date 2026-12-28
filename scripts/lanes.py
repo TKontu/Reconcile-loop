@@ -20,8 +20,12 @@ is still ``running``: only its result and PR say it finished. A lane started wit
 probes ``done`` once that file exists and is not empty, even while its process or agent is still
 alive, so a lane whose driver never exits does not hold the loop.
 
+``worktree <lane> --branch B [--from REF]`` creates a lane worktree and prints its path: under
+``[supervisor] lane_root``, or ``~/lanes/<slug>/<lane>`` on local disk when the checkout is on a
+network file system, else beside the checkout as ``<repo>-<lane>``.
+
 ``cleanup`` releases finished lanes; a dry run unless ``--go``. Lane worktrees are registered
-worktrees at a sibling path (``<repo>-...``) or a record's cwd. One is removed with plain
+worktrees at a sibling path (``<repo>-...``), under the lane root, or at a record's cwd. One is removed with plain
 ``git worktree remove`` once the newest PR on its branch is merged or closed and none is open,
 or, for a ``recorded`` lane, once its branch has no PR or its tree is detached and its HEAD is on a
 remote branch. Untracked launchers (``run.sh``, ``*_runner.sh``), caches and main-checkout copies
@@ -195,6 +199,9 @@ def _models() -> Any:
 
 HERDR_NAME_MAX = 32  # Herdr refuses a longer agent name with invalid_agent_name
 SLUG_MAX = HERDR_NAME_MAX - len("round-planner-")  # the longest name built on the slug
+NETWORK_FS = frozenset(
+    {"nfs", "nfs4", "cifs", "smb3", "9p", "fuse.sshfs", "ceph", "glusterfs", "fuse.glusterfs"}
+)
 
 
 def short_slug(raw: str) -> str:
@@ -208,14 +215,87 @@ def short_slug(raw: str) -> str:
     return f"{slug[: SLUG_MAX - 5].rstrip('-')}-{hashlib.sha1(slug.encode()).hexdigest()[:4]}"
 
 
+def _supervisor_config(root: Path) -> dict[str, Any]:
+    try:
+        section = tomllib.loads((root / ".agent" / "config.toml").read_text()).get("supervisor", {})
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    return section if isinstance(section, dict) else {}
+
+
+def repo_slug(root: Path = ROOT) -> str:
+    """The slug of ``[supervisor] name`` or the dir, shortened by :func:`short_slug`."""
+    return short_slug(str(_supervisor_config(root).get("name") or root.name))
+
+
 def lane_prefix(root: Path = ROOT) -> str:
     """The supervisor's naming rule: ``live-<slug>-``, slug from ``[supervisor] name`` or the dir."""
+    return f"live-{repo_slug(root)}-"
+
+
+def fs_type(path: Path, mountinfo: str = "/proc/self/mountinfo") -> str:
+    """The file system type of the mount holding ``path`` (longest mount point), or ""."""
+    best, kind = "", ""
     try:
-        raw = tomllib.loads((root / ".agent" / "config.toml").read_text()).get("supervisor", {})
-        raw = raw.get("name")
-    except (OSError, tomllib.TOMLDecodeError):
-        raw = None
-    return f"live-{short_slug(str(raw or root.name))}-"
+        with open(mountinfo, encoding="utf-8") as fh:
+            for line in fh:
+                left, _, right = line.partition(" - ")
+                fields = left.split()
+                point = fields[4].replace("\\040", " ") if len(fields) > 4 else ""
+                inside = str(path) == point or str(path).startswith(point.rstrip("/") + "/")
+                if inside and len(point) > len(best):
+                    best, kind = point, (right.split() or [""])[0]
+    except OSError:
+        return ""
+    return kind
+
+
+def lane_root(root: Path = ROOT, mountinfo: str = "/proc/self/mountinfo") -> Path | None:
+    """Where lane worktrees go; None means beside the checkout (``<repo>-<lane>``).
+
+    ``[supervisor] lane_root`` wins (``~`` expands, a relative path is taken from the checkout;
+    "sibling" keeps the old place). Otherwise a checkout on a network file system gets
+    ``~/lanes/<slug>``, when the home directory is on local disk: a checkout, build and
+    ``git status`` there ran 4 to 17 times faster than on an NFS share of hard disks.
+    """
+    configured = _supervisor_config(root).get("lane_root")
+    if configured == "sibling":
+        return None
+    if configured:
+        return root / Path(str(configured)).expanduser()  # an absolute path replaces root
+    home = Path.home()
+    on_share = fs_type(root.resolve(), mountinfo) in NETWORK_FS
+    if on_share and fs_type(home.resolve(), mountinfo) not in NETWORK_FS:
+        return home / "lanes" / repo_slug(root)
+    return None
+
+
+def lane_dir_for(lane: str, root: Path = ROOT, base: Path | None = None) -> Path:
+    """The worktree path of a lane: under the lane root, else beside the checkout."""
+    return base / lane if base else root.with_name(f"{root.name}-{lane}")
+
+
+def add_worktree(
+    lane: str, branch: str, *, start: str = "", root: Path = ROOT, seams: Seams | None = None,
+    base: Path | None = None,
+) -> Path:  # fmt: skip
+    """Create the lane's worktree on ``branch`` (new from ``start``, or existing) and return it."""
+    seams = seams or default_seams()
+    if not LANE_RE.fullmatch(lane):
+        raise LaneError(f"lane name {lane!r}: use lowercase letters, digits and '-'")
+    path = lane_dir_for(lane, root, base if base is not None else lane_root(root))
+    if path.exists():
+        raise LaneError(f"{path} already exists; pick another lane name or let cleanup release it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rc, _ = seams.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], 60)
+    if rc == 0 and not start:
+        cmd = ["git", "-C", str(root), "worktree", "add", str(path), branch]
+    else:
+        cmd = ["git", "-C", str(root), "worktree", "add", "-b", branch, str(path), start or "HEAD"]
+    rc, out = seams.run(cmd, 1800)
+    if rc:
+        raise LaneError(f"git worktree add failed: {out[:300]}")
+    return path
 
 
 def lanes_dir(root: Path) -> Path:
@@ -680,8 +760,12 @@ def cleanup(
     by_cwd = {r["cwd"]: r for r in rows if r.get("cwd")}
     by_label = {r["label"]: r for r in rows if r.get("label")}
 
+    local = lane_root(root)
+
     def lane_path(path: str) -> bool:
-        return path != str(root) and (path.startswith(f"{root}-") or path in by_cwd)
+        if path == str(root):
+            return False
+        return path.startswith(f"{root}-") or path in by_cwd or bool(local and _inside(str(local), [path]))
 
     def record_hold(record: Mapping[str, Any] | None) -> str | None:
         if record is None or record["state"] in RELEASABLE:
@@ -814,6 +898,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     rec_p.add_argument("--note", default="")
     clean_p = sub.add_parser("cleanup", help="release finished lanes; a dry run unless --go")
     clean_p.add_argument("--go", action="store_true")
+    wt_p = sub.add_parser("worktree", help="create a lane worktree (local disk when the repo is on NFS)")
+    wt_p.add_argument("lane")
+    wt_p.add_argument("--branch", required=True, help="the lane's branch; new unless it exists")
+    wt_p.add_argument("--from", dest="start", default="", help="start point of a new branch (HEAD)")
     args = parser.parse_args(argv)
     try:
         if args.action == "start":
@@ -834,6 +922,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"no lanes recorded under {lanes_dir(ROOT)}")
         elif args.action == "recorded":
             print(f"recorded {mark_recorded(ROOT, args.lane, args.note)['label']}")
+        elif args.action == "worktree":
+            print(add_worktree(args.lane, args.branch, start=args.start))
         else:
             for line in cleanup(go=args.go):
                 print(line)
