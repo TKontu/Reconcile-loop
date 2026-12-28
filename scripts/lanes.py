@@ -51,6 +51,7 @@ with scripts/loop_models.py run; the audit after each round reports one that did
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -192,6 +193,9 @@ def _models() -> Any:
     return mod
 
 
+SLUG_MAX = 32 - len("round-planner-")  # round_supervisor.short_slug: Herdr's 32-character names
+
+
 def lane_prefix(root: Path = ROOT) -> str:
     """The supervisor's naming rule: ``live-<slug>-``, slug from ``[supervisor] name`` or the dir."""
     try:
@@ -200,6 +204,8 @@ def lane_prefix(root: Path = ROOT) -> str:
     except (OSError, tomllib.TOMLDecodeError):
         raw = None
     slug = re.sub(r"[^a-z0-9]+", "-", str(raw or root.name).lower()).strip("-") or "repo"
+    if len(slug) > SLUG_MAX:  # the same shortening as round_supervisor.short_slug
+        slug = f"{slug[: SLUG_MAX - 5].rstrip('-')}-{hashlib.sha1(slug.encode()).hexdigest()[:4]}"
     return f"live-{slug}-"
 
 
@@ -490,10 +496,11 @@ def _worktrees(seams: Seams) -> dict[str, str]:
 
 # Untracked files that never make a lane tree dirty: launchers, caches and main-checkout copies.
 DISPOSABLE_NAMES = frozenset(
-    {".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-)
+    {".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".tox",
+     ".nox"}
+)  # fmt: skip
 DISPOSABLE_PATHS = frozenset({".env", "HANDOFF.md", ".claude/settings.local.json"})
-LAUNCHER_RE = re.compile(r"run\.sh|[\w.-]*_runner\.sh")
+LAUNCHER_RE = re.compile(r"run[\w.-]*\.sh|[\w.-]*_runner\.sh")  # run.sh, run2.sh, run-gate.sh
 
 
 def disposable(rel: str) -> bool:
@@ -504,6 +511,12 @@ def disposable(rel: str) -> bool:
     if path.as_posix() in DISPOSABLE_PATHS or any(p in DISPOSABLE_NAMES for p in path.parts):
         return True
     return len(path.parts) == 1 and bool(LAUNCHER_RE.fullmatch(path.name))
+
+
+def build_output(tree: Path, rel: str) -> bool:
+    """Cargo's build dir: ``target/`` beside a Cargo.toml. It is rebuilt from source, never data."""
+    path = Path(rel.strip('"').rstrip("/"))
+    return path.name == "target" and (tree / path.parent / "Cargo.toml").is_file()
 
 
 def _dirty(path: str, seams: Seams) -> bool:
@@ -529,7 +542,7 @@ def _holds_raw(path: str, seams: Seams) -> str | None:
         return "(ignored files unknown)"
     tree = Path(path)
     for rel in sorted(ln.strip().strip('"') for ln in out.splitlines() if ln.strip()):
-        if disposable(rel):
+        if disposable(rel) or build_output(tree, rel):
             continue
         target = tree / rel.rstrip("/")
         if target.is_file() and not target.is_symlink():
@@ -612,6 +625,21 @@ def _tree_hold(path: str, branch: str, seams: Seams, recorded: bool = False) -> 
 
 def _inside(path: str, cwds: Iterable[str]) -> bool:
     return any(c == path or c.startswith(path + "/") for c in cwds)
+
+
+def _ran_outside_trees(
+    record: Mapping[str, Any] | None, raw: Sequence[str], trees: Iterable[str]
+) -> bool:
+    """A finished lane that ran outside every worktree (a gate or data dir): its tab keeps nothing.
+
+    Every pane must sit in the record's own cwd, so a pane elsewhere still reads as foreign.
+    """
+    if not record or record["state"] not in RELEASABLE or not raw:
+        return False
+    home = str(record.get("cwd") or "")
+    if not home or any(_inside(t, [home]) for t in trees):
+        return False
+    return all(c and _inside(home, [c.removesuffix(DELETED)]) for c in raw)
 
 
 def cleanup(
@@ -697,6 +725,8 @@ def cleanup(
                 paths = {home}  # a pane reports a parent dir; the record names the lane worktree
                 if any(p in trees and holds.get(p) for p in paths):
                     hold = "worktree-kept"
+            elif _ran_outside_trees(record, raw, trees):
+                paths = set()  # nothing to remove after it: the tab is all that is left
             else:
                 hold = "foreign"  # a pane outside the lane paths, with no record to attribute it to
         elif any(p in trees and holds.get(p) for p in paths):

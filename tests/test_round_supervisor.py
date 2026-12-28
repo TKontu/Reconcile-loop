@@ -374,7 +374,7 @@ class StateTests(unittest.TestCase):
         sup = rs.Supervisor(CFG, (), FakeHerdr([]))
         tracked = mock.patch.object(rs.loop_models, "track_lanes", lambda *_a: calls.append("tracked"))
         with tracked, mock.patch.object(rs, "_lanes_module", lambda: fake):
-            sup.release_lanes()
+            sup.release_lanes(0)
         self.assertEqual(calls[0], "tracked")  # the model audit reads lane transcripts first
         self.assertTrue(calls[1]["go"])
         logged = (self.tmp / "supervisor.log").read_text()
@@ -382,10 +382,10 @@ class StateTests(unittest.TestCase):
         self.assertNotIn("open-pr", logged)  # holds stay quiet; the round's own cleanup lists them
         broken = types.SimpleNamespace(cleanup=mock.Mock(side_effect=RuntimeError("gh down")))
         with tracked, mock.patch.object(rs, "_lanes_module", lambda: broken):
-            sup.release_lanes()
+            sup.release_lanes(0)
         self.assertIn("lane cleanup failed: RuntimeError('gh down')", (self.tmp / "supervisor.log").read_text())
         with tracked, mock.patch.object(rs, "_lanes_module", lambda: None):
-            sup.release_lanes()  # lanes.py is optional
+            sup.release_lanes(0)  # lanes.py is optional
 
     def test_each_round_logs_one_cloud_usage_row_and_never_stops_on_it(self):
         sent = []
@@ -427,7 +427,7 @@ class StateTests(unittest.TestCase):
         sup.observe = lambda _now: None
         sup.end_session = lambda: order.append("end")
         sup.audit_models = lambda _now: None
-        sup.release_lanes = lambda: order.append("release")
+        sup.release_lanes = lambda _now: order.append("release")
         sup.log_usage = lambda: order.append("usage")
         sup.check_version = lambda _now: order.append("version")
         sup.begin_round = lambda n: order.append(f"begin {n}")
@@ -458,6 +458,29 @@ class StateTests(unittest.TestCase):
             sup.tick_failed(boom, minute * 60)
         self.assertEqual(len(self.health()), 2)
         self.assertIn("health", rs.FEED_KINDS)
+
+    def test_lane_worktrees_held_for_a_day_reach_the_news_once_a_day(self):
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        report = [
+            "hold /w/p-a1 (lane/a1): raw-store target/ (2.0 GB; move it out of the tree, then rerun cleanup)",
+            "hold /w/p-a2 (lane/a2): open-pr",
+            "hold /w/p-a3 (detached): dirty",
+            "hold /w/p-a4 (lane/a4): lane a4 running",
+            "hold tab t1 live-p-a1: worktree-kept",
+        ]  # fmt: skip
+        sup.note_held(report, 0)
+        sup.note_held(report, 23 * 3600)
+        self.assertEqual(self.health(), [])
+        sup.note_held(report, 24 * 3600)
+        self.assertEqual(len(self.health()), 1)
+        self.assertIn("2 lane worktrees held over 24 h", self.health()[0])
+        self.assertIn("raw-store", self.health()[0])
+        self.assertIn("dirty", self.health()[0])
+        sup.note_held(report, 30 * 3600)
+        self.assertEqual(len(self.health()), 1)  # once a day
+        sup.note_held([], 31 * 3600)  # released: the clock starts again
+        sup.note_held(report, 49 * 3600)
+        self.assertEqual(len(self.health()), 1)
 
     def test_new_code_on_disk_asks_for_a_restart_between_rounds(self):
         with mock.patch.object(rs, "code_version", return_value="aaa111"):
@@ -862,6 +885,28 @@ class RepoNameTests(unittest.TestCase):
     def test_config_name_overrides_the_directory(self):
         names = rs.repo_names(Path("/work/checkout"), {"supervisor": {"name": "Alpha"}})
         self.assertEqual(names["agent"], "round-planner-alpha")
+
+    def test_a_long_slug_is_cut_to_fit_herdrs_32_character_names(self):
+        names = rs.repo_names(Path("/work/multiphysics-hub-mcp"), {})
+        self.assertTrue(all(len(names[k]) <= 32 for k in ("agent", "loop_tab", "manager")))
+        self.assertLessEqual(len(names["slug"]), rs.SLUG_MAX)
+        self.assertTrue(names["slug"].startswith("multiphysics-"))
+        self.assertEqual(names, rs.repo_names(Path("/elsewhere/multiphysics-hub-mcp"), {}))
+        self.assertNotEqual(names["slug"], rs.repo_names(Path("/w/multiphysics-hub-mcq"), {})["slug"])
+        self.assertEqual(rs.repo_names(Path("/w/ltca-system-solver"), {})["slug"], "ltca-system-solver")
+
+    def test_lanes_py_cuts_a_long_slug_the_same_way(self):
+        spec = importlib.util.spec_from_file_location("lanes_t", Path(rs.__file__).with_name("lanes.py"))
+        lanes = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"lanes_t": lanes}):  # its dataclasses look themselves up
+            spec.loader.exec_module(lanes)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "x"
+            (root / ".agent").mkdir(parents=True)
+            for name in ("multiphysics-hub-mcp", "short"):
+                (root / ".agent/config.toml").write_text(f'[supervisor]\nname = "{name}"\n')
+                config = {"supervisor": {"name": name}}
+                self.assertEqual(lanes.lane_prefix(root), rs.repo_names(root, config)["lane_prefix"])
 
     def test_two_repos_get_distinct_names(self):
         a, b = (rs.repo_names(Path(f"/work/{n}"), {}) for n in ("alpha", "beta"))

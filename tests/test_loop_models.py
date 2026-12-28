@@ -180,6 +180,54 @@ class ReviewerTests(unittest.TestCase):
         self.assertEqual(out.getvalue().split(), ["codex", "gpt-a"])
 
 
+AGY = lm.parse_table({"supervisor": {"models": {
+    "claude": {"increment": "claude-opus-5-5"},
+    "agy": {"increment": "gem-b", "review": ["gem-r"]},
+}}})  # fmt: skip
+
+
+class ReviewLaunchTests(unittest.TestCase):
+    """A Claude planner's auto mode refuses to start agy with every permission skipped."""
+
+    def test_an_agy_review_gets_an_allow_list_instead_of_skipped_permissions(self):
+        argv = lm.command(AGY, "agy", "review", "", ["-p", "review PR 7"], allow=["scripts/gate.sh"])
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
+        self.assertEqual(argv[argv.index("--model") + 1], "gem-r")
+        rules = json.loads(argv[argv.index("--settings") + 1])["permissions"]
+        for wanted in ("command(git)", "command(gq)", "command(cargo)", "command(scripts/gate.sh)"):
+            self.assertIn(wanted, rules["allow"])
+        for wanted in ("command(gh pr merge)", "command(git push)", "command(gh pr comment)"):
+            self.assertIn(wanted, rules["deny"])
+        self.assertFalse(any(r.endswith("*)") for r in rules["allow"] + rules["deny"]))  # never matches
+        self.assertEqual(argv[-2:], ["-p", "review PR 7"])
+
+    def test_a_permission_flag_on_an_agy_review_is_refused(self):
+        for flag in ("--dangerously-skip-permissions", "--mode=auto", "--sandbox"):
+            with self.subTest(flag), self.assertRaises(lm.ModelError):
+                lm.command(AGY, "agy", "review", "", ["-p", flag, "task"])
+
+    def test_agy_work_lanes_and_other_reviewers_are_unchanged(self):
+        argv = lm.command(AGY, "agy", "increment", "", ["-p", "--dangerously-skip-permissions", "t"])
+        self.assertNotIn("--settings", argv)
+        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertNotIn("accept-edits", lm.command(AGY, "claude", "review", "", ["-p", "t"]))
+
+    def test_projects_add_review_commands_in_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(lm.review_allow(root), [])
+            (root / ".agent").mkdir()
+            (root / ".agent/config.toml").write_text('[supervisor]\nreview_allow = ["make gate"]\n')
+            self.assertEqual(lm.review_allow(root), ["make gate"])
+
+    def test_the_round_prompt_says_how_to_start_a_review_and_to_report_a_fallback(self):
+        text = "\n".join(lm.prompt_rules(AGY))
+        self.assertIn("--role review -- -p", text)
+        self.assertIn("no permission flag", text)
+        self.assertIn("review fell back", text)
+
+
 class UnattendedTests(unittest.TestCase):
     def test_every_harness_has_flags_that_never_wait_on_a_dialog(self):
         self.assertEqual(set(lm.UNATTENDED), set(lm.HARNESSES))

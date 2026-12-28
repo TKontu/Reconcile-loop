@@ -461,6 +461,23 @@ class CleanupTests(LaneTestCase):
         self.assertEqual(clean[-1], ".claude/settings.local.json")
         self.assertNotIn(path, self.world.trees)
 
+    def test_cargo_build_output_and_numbered_launchers_never_hold_a_tree(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        (self.lane_dir / "Cargo.toml").touch()  # tracked in a real tree; the fake lists all as ignored
+        for build in ("target/debug", "node_modules/x"):
+            (self.lane_dir / build).mkdir(parents=True)
+            (self.lane_dir / build / "blob").write_bytes(b"\0" * 64)
+        self.world.status[path] = "?? run2.sh\n?? run-gate.sh"
+        self.assertIn(f"removed {path} (lane/a1)", self.cleanup())
+
+    def test_a_target_dir_without_a_cargo_manifest_is_still_data(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        (self.lane_dir / "target").mkdir()
+        (self.lane_dir / "target" / "hits.csv").write_text("1")
+        self.assertIn(f"hold {path} (lane/a1): raw-store target/ (1 B; move it out of the tree, then rerun cleanup)", self.cleanup())
+
     def test_real_uncommitted_files_still_hold_the_tree(self):
         path = self.finished_lane()
         self.world.tabs, self.world.panes = [], []
@@ -612,6 +629,20 @@ class CleanupTests(LaneTestCase):
         self.world.panes.append({"tab_id": record["tab_id"], "cwd": path, "agent_status": "idle"})
         report = self.cleanup(go=False)
         self.assertIn(f"hold tab {record['tab_id']} live-proj-a1: foreign", report)
+
+    def test_a_finished_lane_run_in_a_data_dir_releases_its_tab(self):
+        data = self.root.parent / "proj-data" / "gate"
+        data.mkdir(parents=True)
+        record = self.start(cwd=data, branch="")
+        Path(record["rc_file"]).write_text("0\n2026-01-01T00:00:00Z\n")
+        lanes.mark_recorded(self.root, "a1", "round 9")
+        pane = {"tab_id": record["tab_id"], "cwd": str(data), "agent_status": "unknown"}
+        self.world.panes = [pane, {**pane, "cwd": "/elsewhere"}]
+        self.assertIn(f"hold tab {record['tab_id']} live-proj-a1: foreign", self.cleanup(go=False))
+        self.world.panes = [pane]
+        self.assertIn(f"closed tab {record['tab_id']} live-proj-a1", self.cleanup())
+        self.assertEqual(self.world.tabs, [])
+        self.assertTrue(data.is_dir())
 
     def test_a_working_pane_still_holds_its_tab_before_attribution(self):
         _, record = self.agent_lane_reporting_parent()

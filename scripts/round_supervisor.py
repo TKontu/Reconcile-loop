@@ -52,6 +52,7 @@ import tty
 import urllib.request
 import uuid
 import zoneinfo
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,13 +70,26 @@ def project_config(root: Path = ROOT) -> dict[str, Any]:
         return {}
 
 
+HERDR_NAME_MAX = 32  # Herdr refuses a longer agent name with invalid_agent_name
+SLUG_MAX = HERDR_NAME_MAX - len("round-planner-")  # the longest name built on the slug
+
+
+def short_slug(raw: str) -> str:
+    """A lowercase slug that fits every derived Herdr name; a long one keeps a 4-hex hash tail."""
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "repo"
+    if len(slug) <= SLUG_MAX:
+        return slug
+    tail = hashlib.sha1(slug.encode()).hexdigest()[:4]
+    return f"{slug[: SLUG_MAX - 5].rstrip('-')}-{tail}"
+
+
 def repo_names(root: Path, config: dict[str, Any]) -> dict[str, str]:
     """Herdr agent names are global across projects, so every name carries this repo's slug.
 
-    The slug is `[supervisor] name` from .agent/config.toml, else the checkout's directory name.
+    The slug is `[supervisor] name` from .agent/config.toml, else the checkout's directory name,
+    shortened to fit Herdr's 32-character limit (see :func:`short_slug`).
     """
-    raw = str(config.get("supervisor", {}).get("name") or root.name)
-    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "repo"
+    slug = short_slug(str(config.get("supervisor", {}).get("name") or root.name))
     return {
         "slug": slug,
         "agent": f"round-planner-{slug}",
@@ -615,6 +629,11 @@ NOTE_MAX = 140
 FEED_KINDS = ("result", "issue", "decision", "open", "ruling", "round", "watchdog", "halt", "health")
 HEALTH_WINDOW_S = 15 * 60  # this many seconds hold 3 tick errors: a storm, not a hiccup
 HEALTH_EVERY_S = 60 * 60  # at most one health entry of each kind an hour
+LANES_HELD_S = 24 * 60 * 60  # a lane worktree held this long is reported, once a day
+# Holds that resolve on their own (an open PR, a live or carried lane, a busy shell); others wait on
+# someone (raw data to move, uncommitted or unpushed work, no PR) and are what piles up.
+WAITING_HOLDS = ("open-pr", "lane ", "carried", "busy", "active")
+HOLD_RE = re.compile(r"hold (/\S+) \((?:[^)]*)\): (.+)")
 NOTE_KINDS = ("result", "issue", "decision", "open", "ruling", "stage")
 WAKE_AFTER_DEFAULT = "90m"
 MAIN_PATH_RE = re.compile(
@@ -804,10 +823,11 @@ class Supervisor:
         self.version = code_version()
         self.errors: list[float] = []
         self.health_at: dict[str, float] = {}
+        self.held_since: dict[str, float] = {}  # lane worktree -> when cleanup first held it
 
-    def health(self, key: str, text: str, now: float) -> None:
+    def health(self, key: str, text: str, now: float, every: float = HEALTH_EVERY_S) -> None:
         """A throttled news entry for a fault that would otherwise only reach supervisor.log."""
-        if now - self.health_at.get(key, -HEALTH_EVERY_S) >= HEALTH_EVERY_S:
+        if now - self.health_at.get(key, -every) >= every:
             self.health_at[key] = now
             news("health", text[:NOTE_MAX], ref=key)
 
@@ -936,11 +956,13 @@ class Supervisor:
         log(f"adopted round {cur['round']} session={self.session}")
         return True
 
-    def release_lanes(self) -> None:
+    def release_lanes(self, now: float) -> None:
         """Release finished lanes between rounds in code, not only when a round remembers to.
 
         lanes.py cleanup holds anything uncertain (carried, running, open PR, dirty, unpushed, busy,
-        raw data); only what it actually removed or closed is logged.
+        raw data); only what it actually removed or closed is logged. A worktree held for a reason
+        that waits on someone (raw data, uncommitted work, no PR) for over a day gets a daily
+        `health` entry, so held lanes do not pile up unseen.
         """
         mod = _lanes_module()
         if mod is None:
@@ -954,6 +976,20 @@ class Supervisor:
         for line in report:
             if line.startswith(("removed ", "closed tab ")):
                 log(f"lane cleanup: {line}")
+        self.note_held(report, now)
+
+    def note_held(self, report: Sequence[str], now: float) -> None:
+        held = {}
+        for line in report:
+            if (m := HOLD_RE.fullmatch(line)) and not m[2].startswith(WAITING_HOLDS):
+                held[m[1]] = m[2].split()[0].rstrip(":")
+        self.held_since = {p: self.held_since.get(p, now) for p in held}
+        old = [p for p, since in self.held_since.items() if now - since >= LANES_HELD_S]
+        if old:
+            counts = Counter(held[p] for p in old)
+            why = ", ".join(f"{n} {reason}" for reason, n in counts.most_common())
+            text = f"{len(old)} lane worktrees held over 24 h ({why}); lanes.py cleanup names them"
+            self.health("lanes-held", text, now, every=LANES_HELD_S)
 
     def log_usage(self) -> None:
         """One row per round in gpuqueue's cloud-usage ledger (POST <GQ_URL>/usage/cloud), when
@@ -1174,7 +1210,7 @@ class Supervisor:
             wake = wait_of(sentinel, now) if sentinel and sentinel.get("wake_on") else None
             self.end_session()
             self.audit_models(now)
-            self.release_lanes()
+            self.release_lanes(now)
             self.log_usage()
             self.check_version(now)
             sha = main_sha(self.herdr.run)
