@@ -1,5 +1,6 @@
 """The optional round supervisor: completion, carry-safe recycling and the no-endless-wait bound."""
 
+import contextlib
 import datetime
 import importlib.util
 import io
@@ -965,6 +966,31 @@ class WorkspaceTests(unittest.TestCase):
     def test_round_prompt_forbids_lane_workspaces(self):
         prompt = rs.ROUND_PROMPT.format(round=1, script="s", lane_prefix=rs.LANE_PREFIX, lanes="l")
         self.assertIn("never create a Herdr workspace", prompt)
+
+
+class HaltAllTests(unittest.TestCase):
+    def test_one_command_stops_every_live_supervisor_under_a_root(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            states = {name: root / name / ".agent-runs" / "supervisor" for name in ("live", "down")}
+            for state in states.values():
+                state.mkdir(parents=True)
+                (state / "lock").touch()
+            (root / "plain").mkdir()
+            with (states["live"] / "lock").open("a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(rs.main(["halt-all", "--root", tmp]), 0)
+                self.assertTrue((states["live"] / "STOP").exists())
+                self.assertFalse((states["down"] / "STOP").exists())  # nothing to stop
+                self.assertIn("1 of 2", out.getvalue())
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rs.main(["halt-all", "--root", tmp, "--after-round"])
+                self.assertTrue((states["live"] / "STOP_AFTER_ROUND").exists())
+            self.assertFalse((root / "plain" / ".agent-runs").exists())
 
 
 class DashboardTests(unittest.TestCase):

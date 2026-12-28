@@ -1,11 +1,13 @@
 """The role/model table: no launch on an unnamed or unlisted model, and use is checked after."""
 
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -148,6 +150,34 @@ class LaunchTests(unittest.TestCase):
     def test_run_leaves_the_task_text_alone(self):
         argv = lm.command(TABLE, "claude", "increment", "", ["-p", "--", "explain --model fable"])
         self.assertEqual(argv[-1], "explain --model fable")
+
+
+class ReviewerTests(unittest.TestCase):
+    def test_review_goes_to_another_harness_when_the_table_has_one(self):
+        self.assertEqual(lm.reviewer(TABLE, "claude"), ("codex", "gpt-a"))  # increment stands in
+        self.assertEqual(lm.reviewer(TABLE, "codex"), ("claude", "claude-opus-5-5"))
+        table = lm.parse_table({"supervisor": {"models": {
+            "claude": {"increment": "claude-opus-5-5"},
+            "codex": {"increment": "gpt-a"},
+            "agy": {"increment": "gem-b", "review": ["gem-r"]},
+        }}})  # fmt: skip
+        self.assertEqual(lm.reviewer(table, "claude"), ("agy", "gem-r"))  # a named reviewer first
+        self.assertEqual(lm.resolve(table, "agy", "review"), "gem-r")
+        self.assertEqual(lm.resolve(table, "codex", "review"), "gpt-a")
+
+    def test_one_harness_reviews_its_own_work_and_no_table_names_nothing(self):
+        alone = lm.parse_table({"supervisor": {"models": {"claude": CONFIG["supervisor"]["models"]["claude"]}}})
+        self.assertEqual(lm.reviewer(alone, "claude"), ("claude", "claude-opus-5-5"))
+        self.assertEqual(lm.reviewer({}, "codex"), ("codex", ""))
+
+    def test_the_round_prompt_and_the_cli_name_the_cross_harness_reviewer(self):
+        self.assertTrue(any("review" in line and "another harness" in line for line in lm.prompt_rules(TABLE)))
+        alone = lm.parse_table({"supervisor": {"models": {"codex": {"increment": "gpt-a"}}}})
+        self.assertFalse(any("another harness" in line for line in lm.prompt_rules(alone)))
+        out = io.StringIO()
+        with mock.patch.object(lm, "load_table", return_value=TABLE), redirect_stdout(out):
+            self.assertEqual(lm.main(["reviewer", "claude"]), 0)
+        self.assertEqual(out.getvalue().split(), ["codex", "gpt-a"])
 
 
 class UnattendedTests(unittest.TestCase):
