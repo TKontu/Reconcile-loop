@@ -429,6 +429,7 @@ class StateTests(unittest.TestCase):
         sup.audit_models = lambda _now: None
         sup.release_lanes = lambda: order.append("release")
         sup.log_usage = lambda: order.append("usage")
+        sup.check_version = lambda _now: order.append("version")
         sup.begin_round = lambda n: order.append(f"begin {n}")
         with (
             mock.patch.object(rs, "decide", lambda *_a: rs.Action("next", "complete")),
@@ -436,7 +437,40 @@ class StateTests(unittest.TestCase):
             mock.patch.object(rs.time, "sleep"),
         ):
             self.assertTrue(sup.step())
-        self.assertEqual(order, ["end", "release", "usage", f"begin {sup.t.round + 1}"])
+        self.assertEqual(order, ["end", "release", "usage", "version", f"begin {sup.t.round + 1}"])
+
+    def health(self):
+        return [e["text"] for e in rs.read_news() if e["kind"] == "health"]
+
+    def test_a_storm_of_tick_errors_reaches_the_news_once_an_hour(self):
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        boom = RuntimeError("planner identity changed")
+        sup.tick_failed(boom, 0)
+        sup.tick_failed(boom, 20 * 60)  # two errors far apart are noise, not a storm
+        self.assertEqual(self.health(), [])
+        for minute in range(21, 30):
+            sup.tick_failed(boom, minute * 60)
+        self.assertEqual(len(self.health()), 1)  # throttled
+        self.assertIn("3 tick errors in 15 min", self.health()[0])
+        self.assertIn("planner identity changed", self.health()[0])
+        self.assertEqual((self.tmp / "supervisor.log").read_text().count("tick error"), 11)
+        for minute in range(90, 93):
+            sup.tick_failed(boom, minute * 60)
+        self.assertEqual(len(self.health()), 2)
+        self.assertIn("health", rs.FEED_KINDS)
+
+    def test_new_code_on_disk_asks_for_a_restart_between_rounds(self):
+        with mock.patch.object(rs, "code_version", return_value="aaa111"):
+            sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+            sup.check_version(0)
+        self.assertEqual(self.health(), [])
+        with mock.patch.object(rs, "code_version", return_value="bbb222"):
+            sup.check_version(60)
+            sup.check_version(120)  # throttled
+        self.assertEqual(len(self.health()), 1)
+        self.assertIn("aaa111", self.health()[0])
+        self.assertIn("stop-after-round", self.health()[0])
+        self.assertRegex(rs.code_version(), r"^[0-9a-f]{12}$")
 
     def test_prompts_and_launches_name_the_projects_own_entry_points(self):
         sibling = Path(rs.__file__).resolve().with_name("lanes.py")
