@@ -468,7 +468,7 @@ class CleanupTests(LaneTestCase):
         for build in ("target/debug", "node_modules/x"):
             (self.lane_dir / build).mkdir(parents=True)
             (self.lane_dir / build / "blob").write_bytes(b"\0" * 64)
-        self.world.status[path] = "?? run2.sh\n?? run-gate.sh"
+        self.world.status[path] = "?? run2.sh"
         self.assertIn(f"removed {path} (lane/a1)", self.cleanup())
 
     def test_a_target_dir_without_a_cargo_manifest_is_still_data(self):
@@ -477,6 +477,12 @@ class CleanupTests(LaneTestCase):
         (self.lane_dir / "target").mkdir()
         (self.lane_dir / "target" / "hits.csv").write_text("1")
         self.assertIn(f"hold {path} (lane/a1): raw-store target/ (1 B; move it out of the tree, then rerun cleanup)", self.cleanup())
+
+    def test_an_untracked_script_that_only_starts_with_run_is_real_work(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        self.world.status[path] = "?? run_tests.sh"
+        self.assertIn(f"hold {path} (lane/a1): dirty", self.cleanup())
 
     def test_real_uncommitted_files_still_hold_the_tree(self):
         path = self.finished_lane()

@@ -174,19 +174,25 @@ UNATTENDED = {  # one place: a planner and an agent lane both start this way, so
 
 # A review lane reads, builds and runs tests; it never needs every permission. agy starts it with
 # this allow list instead of --dangerously-skip-permissions, which a Claude planner's auto mode
-# refuses to launch ("Undermining Oversight"). agy matches a rule as a command prefix: a trailing *
-# never matches, and a command not allowed ends a headless run with no output, so the list is broad.
+# refuses to launch ("Undermining Oversight"). agy matches a rule as a prefix of the whole command
+# line: a trailing * never matches; a denied command is refused and the run goes on, but one not
+# allowed ends a headless run with no output, so the allow list is broad. It guards against
+# mistakes, not a determined agent: python3 or a chained command (`git log && ...`) runs anything.
+# The hard limit is the token and keys the lane holds.
 REVIEW_ALLOW = (
     "git", "gh", "rg", "grep", "egrep", "sed", "awk", "cat", "head", "tail", "wc", "ls", "find",
     "diff", "sort", "uniq", "cut", "tr", "jq", "file", "stat", "du", "tree", "echo", "printf", "pwd",
-    "which", "env", "timeout", "nproc", "date", "test", "true", "python3", "python", "uv", "pytest",
-    "cargo", "rustc", "npm", "npx", "node", "make", "cmake", "ctest", "go", "gq",
-)  # fmt: skip
+    "which", "nproc", "date", "test", "true", "cd", "realpath", "readlink", "basename", "dirname",
+    "sha256sum", "python3", "python", "uv", "pytest", "ruff", "mypy", "cargo", "rustc", "npm",
+    "npx", "node", "make", "cmake", "ctest", "go", "gq",
+)  # fmt: skip  # no env, timeout or xargs: they would run a denied command unchecked
 REVIEW_DENY = (  # what a reviewer must never do: write to GitHub or move a branch
     "gh pr merge", "gh pr comment", "gh pr review", "gh pr close", "gh pr edit", "gh pr ready",
-    "gh issue", "gh api", "gh release", "gh repo", "git push", "git commit", "git merge",
-    "git rebase", "git reset", "git checkout", "git switch", "git branch", "git tag",
-    "git worktree", "git clean", "git stash",
+    "gh pr create", "gh pr reopen", "gh pr update-branch", "gh pr revert", "gh pr lock",
+    "gh pr unlock", "gh issue", "gh api", "gh release", "gh repo", "gh workflow", "gh run",
+    "gh label", "gh secret", "gh variable", "gh gist", "gh cache", "gh ruleset", "git push",
+    "git commit", "git merge", "git rebase", "git reset", "git checkout", "git switch",
+    "git branch", "git tag", "git worktree", "git clean", "git stash", "git -C",
 )  # fmt: skip
 REVIEW_FLAGS = ("--dangerously-skip-permissions", "--mode", "--sandbox")
 
@@ -204,7 +210,8 @@ def review_allow(root: Path = ROOT) -> list[str]:
         config = tomllib.loads((root / ".agent" / "config.toml").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return []
-    return [str(c) for c in config.get("supervisor", {}).get("review_allow", [])]
+    extra = config.get("supervisor", {}).get("review_allow", [])
+    return [extra] if isinstance(extra, str) else [str(c) for c in extra]
 
 
 def unattended_args(harness: str, permission_mode: str = "") -> list[str]:

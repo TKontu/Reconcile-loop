@@ -500,7 +500,7 @@ DISPOSABLE_NAMES = frozenset(
      ".nox"}
 )  # fmt: skip
 DISPOSABLE_PATHS = frozenset({".env", "HANDOFF.md", ".claude/settings.local.json"})
-LAUNCHER_RE = re.compile(r"run[\w.-]*\.sh|[\w.-]*_runner\.sh")  # run.sh, run2.sh, run-gate.sh
+LAUNCHER_RE = re.compile(r"run\d*\.sh|[\w.-]*_runner\.sh")  # run.sh, run2.sh, live_runner.sh
 
 
 def disposable(rel: str) -> bool:

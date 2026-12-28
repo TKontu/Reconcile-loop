@@ -197,9 +197,11 @@ class ReviewLaunchTests(unittest.TestCase):
         rules = json.loads(argv[argv.index("--settings") + 1])["permissions"]
         for wanted in ("command(git)", "command(gq)", "command(cargo)", "command(scripts/gate.sh)"):
             self.assertIn(wanted, rules["allow"])
-        for wanted in ("command(gh pr merge)", "command(git push)", "command(gh pr comment)"):
+        for wanted in ("command(gh pr merge)", "command(git push)", "command(gh pr create)", "command(gh run)", "command(git -C)"):
             self.assertIn(wanted, rules["deny"])
         self.assertFalse(any(r.endswith("*)") for r in rules["allow"] + rules["deny"]))  # never matches
+        for wrapper in ("env", "timeout", "xargs"):  # each would run a denied command unchecked
+            self.assertNotIn(f"command({wrapper})", rules["allow"])
         self.assertEqual(argv[-2:], ["-p", "review PR 7"])
 
     def test_a_permission_flag_on_an_agy_review_is_refused(self):
@@ -220,6 +222,8 @@ class ReviewLaunchTests(unittest.TestCase):
             (root / ".agent").mkdir()
             (root / ".agent/config.toml").write_text('[supervisor]\nreview_allow = ["make gate"]\n')
             self.assertEqual(lm.review_allow(root), ["make gate"])
+            (root / ".agent/config.toml").write_text('[supervisor]\nreview_allow = "make gate"\n')
+            self.assertEqual(lm.review_allow(root), ["make gate"])  # one string, not its letters
 
     def test_the_round_prompt_says_how_to_start_a_review_and_to_report_a_fallback(self):
         text = "\n".join(lm.prompt_rules(AGY))

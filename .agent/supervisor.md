@@ -101,7 +101,7 @@ python3 $L cleanup           # dry run; --go acts
   delete; the hold names the path and its size, so it can be moved out before the next sweep.
   Cargo's `target/` beside a `Cargo.toml`, `node_modules` and tool caches are build output, not
   data, and never hold a tree. A finished lane that ran outside every worktree (a gate or data
-  dir, all its panes in the record's cwd) has its tab closed. Untracked launchers (`run*.sh`,
+  dir, all its panes in the record's cwd) has its tab closed. Untracked launchers (`run.sh`, `run2.sh`,
   `*_runner.sh`), caches and main-checkout copies (`.env`, `HANDOFF.md`) are deleted
   first and never count as dirty, so a lane's `.env` must stay a copy: keep lane-specific settings
   in the lane's launcher or record, never only in that file. A `recorded` lane is released even when HANDOFF.md still carries
@@ -164,7 +164,10 @@ table (`UNATTENDED` in `scripts/loop_models.py`): Claude `--permission-mode <mod
 review lane (`loop_models.py run agy --role review`) is the exception: it starts in `accept-edits`
 mode with a command allow list (read, build, test, `gq`; `REVIEW_ALLOW` plus
 `[supervisor] review_allow`) and denials for writes to GitHub and branch moves, never with
-`--dangerously-skip-permissions`, which a Claude planner's auto mode refuses to launch. Claude's
+`--dangerously-skip-permissions`, which a Claude planner's auto mode refuses to launch. agy
+matches rules as command-line prefixes, so the list guards against mistakes, not a determined
+agent (`python3` or a chained command runs anything); the token and keys a lane holds are the hard
+limit. Claude's
 auto mode still asks after 3 blocked actions in a row or 20 in total, and for protected paths such
 as `.claude/`; the watchdog refuses a dialog left open for 5 minutes (`blocked_s`) and tells the
 planner to do it another way. Print-mode Claude lanes add `--permission-prompts none`, so nothing
