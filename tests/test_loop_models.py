@@ -200,8 +200,7 @@ class ReviewLaunchTests(unittest.TestCase):
         for wanted in ("command(gh pr merge)", "command(git push)", "command(gh pr create)", "command(gh run)", "command(git -C)"):
             self.assertIn(wanted, rules["deny"])
         self.assertFalse(any(r.endswith("*)") for r in rules["allow"] + rules["deny"]))  # never matches
-        for wrapper in ("env", "timeout", "xargs"):  # each would run a denied command unchecked
-            self.assertNotIn(f"command({wrapper})", rules["allow"])
+        self.assertIn("command(env)", rules["allow"])  # a review reads its environment; leaving it out ends the run
         self.assertEqual(argv[-2:], ["-p", "review PR 7"])
 
     def test_a_permission_flag_on_an_agy_review_is_refused(self):

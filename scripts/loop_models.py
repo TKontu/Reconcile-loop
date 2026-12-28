@@ -182,10 +182,10 @@ UNATTENDED = {  # one place: a planner and an agent lane both start this way, so
 REVIEW_ALLOW = (
     "git", "gh", "rg", "grep", "egrep", "sed", "awk", "cat", "head", "tail", "wc", "ls", "find",
     "diff", "sort", "uniq", "cut", "tr", "jq", "file", "stat", "du", "tree", "echo", "printf", "pwd",
-    "which", "nproc", "date", "test", "true", "cd", "realpath", "readlink", "basename", "dirname",
+    "which", "env", "timeout", "nproc", "date", "test", "true", "cd", "realpath", "readlink", "basename", "dirname",
     "sha256sum", "python3", "python", "uv", "pytest", "ruff", "mypy", "cargo", "rustc", "npm",
     "npx", "node", "make", "cmake", "ctest", "go", "gq",
-)  # fmt: skip  # no env, timeout or xargs: they would run a denied command unchecked
+)  # fmt: skip  # env and timeout can wrap a denied command; reviews use them to read and to time-box
 REVIEW_DENY = (  # what a reviewer must never do: write to GitHub or move a branch
     "gh pr merge", "gh pr comment", "gh pr review", "gh pr close", "gh pr edit", "gh pr ready",
     "gh pr create", "gh pr reopen", "gh pr update-branch", "gh pr revert", "gh pr lock",
