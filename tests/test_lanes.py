@@ -471,6 +471,13 @@ class CleanupTests(LaneTestCase):
         self.world.status[path] = "?? run2.sh"
         self.assertIn(f"removed {path} (lane/a1)", self.cleanup())
 
+    def test_a_target_file_beside_a_cargo_manifest_is_still_data(self):
+        path = self.finished_lane()
+        self.world.tabs, self.world.panes = [], []
+        (self.lane_dir / "Cargo.toml").touch()
+        (self.lane_dir / "target").write_text("1")
+        self.assertIn(f"hold {path} (lane/a1): raw-store target (1 B; move it out of the tree, then rerun cleanup)", self.cleanup())
+
     def test_a_target_dir_without_a_cargo_manifest_is_still_data(self):
         path = self.finished_lane()
         self.world.tabs, self.world.panes = [], []
@@ -645,6 +652,11 @@ class CleanupTests(LaneTestCase):
         pane = {"tab_id": record["tab_id"], "cwd": str(data), "agent_status": "unknown"}
         self.world.panes = [pane, {**pane, "cwd": "/elsewhere"}]
         self.assertIn(f"hold tab {record['tab_id']} live-proj-a1: foreign", self.cleanup(go=False))
+        tree = self.root.parent / "proj-data" / "gate" / "wt"
+        self.world.trees[str(tree)] = "lane/x"  # a pane inside a worktree below the record's cwd
+        self.world.panes = [pane, {**pane, "cwd": str(tree)}]
+        self.assertIn(f"hold tab {record['tab_id']} live-proj-a1: foreign", self.cleanup(go=False))
+        del self.world.trees[str(tree)]
         self.world.panes = [pane]
         self.assertIn(f"closed tab {record['tab_id']} live-proj-a1", self.cleanup())
         self.assertEqual(self.world.tabs, [])

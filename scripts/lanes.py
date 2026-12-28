@@ -516,7 +516,11 @@ def disposable(rel: str) -> bool:
 def build_output(tree: Path, rel: str) -> bool:
     """Cargo's build dir: ``target/`` beside a Cargo.toml. It is rebuilt from source, never data."""
     path = Path(rel.strip('"').rstrip("/"))
-    return path.name == "target" and (tree / path.parent / "Cargo.toml").is_file()
+    return (
+        path.name == "target"
+        and (tree / path).is_dir()
+        and (tree / path.parent / "Cargo.toml").is_file()
+    )
 
 
 def _dirty(path: str, seams: Seams) -> bool:
@@ -637,9 +641,10 @@ def _ran_outside_trees(
     if not record or record["state"] not in RELEASABLE or not raw:
         return False
     home = str(record.get("cwd") or "")
-    if not home or any(_inside(t, [home]) for t in trees):
+    panes = [c.removesuffix(DELETED) for c in raw]
+    if not home or any(_inside(t, [home, *panes]) for t in trees):  # a pane in a worktree keeps it
         return False
-    return all(c and _inside(home, [c.removesuffix(DELETED)]) for c in raw)
+    return all(c and _inside(home, [c]) for c in panes)
 
 
 def cleanup(

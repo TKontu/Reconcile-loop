@@ -16,8 +16,9 @@ multiple agent panels are optional ([pr-verdict](pr-verdict.md) describes one). 
 Prefer a reviewer from another model family than the executor: when `[supervisor.models]` lists two
 or more harnesses, `python3 scripts/loop_models.py reviewer <executor harness>` names another
 harness and its model; with one harness, or no table, review on the same one. Start that reviewer
-with `python3 scripts/loop_models.py run <harness> --role review -- -p "<task>" > <verdict file>`
-and no permission flag: an agy review gets its own read, build and test allow list. If it cannot
+with `python3 scripts/loop_models.py run <harness> --role review -- <flags> "<task>" > <verdict file>`.
+For agy the flags are `-p` and no permission flag: an agy review gets its own read, build and test
+allow list. Claude and Codex take their usual print and unattended flags (Codex: `exec`). If it cannot
 start or is refused, review on the builder's family and say so in the dashboard
 (`note --kind issue --text "cross-model review fell back: <why>" --ref <PR>`).
 

@@ -328,9 +328,10 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
         lines += [
             "  Cross-model review: review each lane's work on another harness than the one that",
             f"  built it ({python} scripts/loop_models.py reviewer <builder harness> names it).",
-            f"  Start it with {python} scripts/loop_models.py run <harness> --role review -- -p",
-            '  "<task>" > <verdict file>, with no permission flag: an agy review gets a read, build',
-            "  and test allow list (no push, merge or PR comment). If it cannot start or is refused,",
+            f"  Start it with {python} scripts/loop_models.py run <harness> --role review -- <flags>",
+            '  "<task>" > <verdict file>. agy: -p and no permission flag (it gets a read, build and',
+            "  test allow list; no push, merge or PR comment); Claude and Codex: their usual print",
+            "  and unattended flags (Codex: exec). If it cannot start or is refused,",
             "  review on the builder's family and record it: note --kind issue --text \"cross-model",
             '  review fell back: <why>" --ref <PR>.',
         ]

@@ -166,7 +166,8 @@ mode with a command allow list (read, build, test, `gq`; `REVIEW_ALLOW` plus
 `[supervisor] review_allow`) and denials for writes to GitHub and branch moves, never with
 `--dangerously-skip-permissions`, which a Claude planner's auto mode refuses to launch. agy
 matches rules as command-line prefixes, so the list guards against mistakes, not a determined
-agent (`python3` or a chained command runs anything); the token and keys a lane holds are the hard
+agent (`python3` or a chained command runs anything), and accept-edits still lets it edit files in
+its checkout (start it in a detached review worktree); the token and keys a lane holds are the hard
 limit. Claude's
 auto mode still asks after 3 blocked actions in a row or 20 in total, and for protected paths such
 as `.claude/`; the watchdog refuses a dialog left open for 5 minutes (`blocked_s`) and tells the

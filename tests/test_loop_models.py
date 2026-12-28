@@ -226,8 +226,9 @@ class ReviewLaunchTests(unittest.TestCase):
 
     def test_the_round_prompt_says_how_to_start_a_review_and_to_report_a_fallback(self):
         text = "\n".join(lm.prompt_rules(AGY))
-        self.assertIn("--role review -- -p", text)
-        self.assertIn("no permission flag", text)
+        self.assertIn("--role review --", text)
+        self.assertIn("agy: -p and no permission flag", text)
+        self.assertIn("Codex: exec", text)  # codex reads -p as --profile
         self.assertIn("review fell back", text)
 
 
