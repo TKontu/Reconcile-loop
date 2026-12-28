@@ -210,6 +210,9 @@ decisions in HANDOFF.md.
   HANDOFF.md names: done (write-up owed), blocked or dead (check its result and its PR; an idle
   agent is not a finished lane). Record it if it is not recorded yet, then mark it with
   python3 {lanes} recorded <lane> --note "<round, PR>". Lanes still running stay carried.
+- Create each lane worktree with python3 {lanes} worktree <lane> --branch <branch> [--from <ref>];
+  it prints the path, on local disk when this checkout is on a network share. Write nothing a
+  review page or another project must read into it: copy that under the main checkout.
 - Live or long work runs only as Herdr lanes, started with
   python3 {lanes} start <lane> --cwd <lane worktree> (--cmd <script> | --agent <kind>
   [--role increment|watch] [--model <model>]), which names the agent and tab

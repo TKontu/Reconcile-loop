@@ -672,6 +672,92 @@ class CleanupTests(LaneTestCase):
 @unittest.skipUnless(
     shutil.which("setsid") and Path("/proc/self").exists(), "needs setsid and /proc"
 )
+class LaneRootTests(LaneTestCase):
+    def mountinfo(self, point, kind):
+        path = Path(self.tmp.name) / "mountinfo"
+        path.write_text(
+            "22 1 0:21 / / rw - ext4 /dev/sda1 rw\n"
+            f"30 22 0:61 / {point} rw,noatime - {kind} srv:/data rw,vers=4.2\n"
+        )
+        return str(path)
+
+    def config(self, body):
+        (self.root / ".agent").mkdir(exist_ok=True)
+        (self.root / ".agent" / "config.toml").write_text("[supervisor]\n" + body + "\n")
+
+    def test_a_checkout_on_nfs_gets_a_local_lane_root(self):
+        info = self.mountinfo(self.tmp.name, "nfs4")
+        self.assertEqual(lanes.fs_type(self.root, info), "nfs4")
+        self.assertEqual(lanes.lane_root(self.root, info), Path.home() / "lanes" / "proj")
+
+    def test_a_local_checkout_keeps_siblings(self):
+        info = self.mountinfo("/elsewhere", "nfs4")
+        self.assertEqual(lanes.fs_type(self.root, info), "ext4")
+        self.assertIsNone(lanes.lane_root(self.root, info))
+        self.assertEqual(lanes.lane_dir_for("a1", self.root), self.root.with_name("proj-a1"))
+
+    def test_config_wins(self):
+        info = self.mountinfo(self.tmp.name, "nfs4")
+        self.config('lane_root = "sibling"')
+        self.assertIsNone(lanes.lane_root(self.root, info))
+        self.config('lane_root = "~/fast/proj"')
+        self.assertEqual(lanes.lane_root(self.root, info), Path.home() / "fast" / "proj")
+
+    def worktree_cmds(self):
+        return [c for c in self.world.calls if c[3:5] == ["worktree", "add"]]
+
+    def test_worktree_makes_a_new_branch_under_the_root(self):
+        base = Path(self.tmp.name) / "local"
+        world = self.world
+        original = world.run
+
+        def run(cmd, timeout=60):
+            if list(cmd)[3:4] == ["rev-parse"]:
+                world.calls.append(list(cmd))
+                return 1, ""
+            if list(cmd)[3:5] == ["worktree", "add"]:
+                world.calls.append(list(cmd))
+                return 0, ""
+            return original(cmd, timeout)
+
+        world.run = run
+        path = lanes.add_worktree("a2", "lane/a2", start="origin/main", root=self.root,
+                                  seams=world.seams(), base=base)  # fmt: skip
+        self.assertEqual(path, base / "a2")
+        self.assertTrue(base.is_dir())
+        self.assertEqual(self.worktree_cmds()[-1][5:], ["-b", "lane/a2", str(base / "a2"), "origin/main"])
+        with self.assertRaises(lanes.LaneError):
+            lanes.add_worktree("A B", "x", root=self.root, seams=world.seams(), base=base)
+
+    def test_worktree_reuses_an_existing_branch_and_refuses_a_taken_path(self):
+        base = Path(self.tmp.name) / "local"
+        world, original = self.world, self.world.run
+
+        def run(cmd, timeout=60):
+            if list(cmd)[3:4] == ["rev-parse"] or list(cmd)[3:5] == ["worktree", "add"]:
+                world.calls.append(list(cmd))
+                return 0, ""
+            return original(cmd, timeout)
+
+        world.run = run
+        lanes.add_worktree("a3", "lane/a3", root=self.root, seams=world.seams(), base=base)
+        self.assertEqual(self.worktree_cmds()[-1][5:], [str(base / "a3"), "lane/a3"])
+        (base / "a3").mkdir(parents=True)
+        with self.assertRaises(lanes.LaneError):
+            lanes.add_worktree("a3", "lane/a3", root=self.root, seams=world.seams(), base=base)
+
+    def test_cleanup_releases_a_finished_lane_under_the_lane_root(self):
+        local = Path(self.tmp.name) / "local"
+        path = str(local / "b1")
+        (local / "b1").mkdir(parents=True)
+        self.config(f'lane_root = "{local}"')
+        self.world.trees[path] = "lane/b1"
+        self.world.prs["lane/b1"] = ["MERGED"]
+        report = self.cleanup()
+        self.assertIn(f"removed {path} (lane/b1)", report)
+        self.assertNotIn(path, self.world.trees)
+
+
 class WrapperTests(unittest.TestCase):
     """The real wrapper, detached with setsid, outside Herdr."""
 
