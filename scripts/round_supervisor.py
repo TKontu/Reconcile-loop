@@ -35,6 +35,7 @@ import contextlib
 import dataclasses
 import datetime
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -611,7 +612,9 @@ def between_rounds(
 
 Run = Callable[[Sequence[str], float], tuple[int, str]]
 NOTE_MAX = 140
-FEED_KINDS = ("result", "issue", "decision", "open", "ruling", "round", "watchdog", "halt")
+FEED_KINDS = ("result", "issue", "decision", "open", "ruling", "round", "watchdog", "halt", "health")
+HEALTH_WINDOW_S = 15 * 60  # this many seconds hold 3 tick errors: a storm, not a hiccup
+HEALTH_EVERY_S = 60 * 60  # at most one health entry of each kind an hour
 NOTE_KINDS = ("result", "issue", "decision", "open", "ruling", "stage")
 WAKE_AFTER_DEFAULT = "90m"
 MAIN_PATH_RE = re.compile(
@@ -627,6 +630,7 @@ ICONS = {
     "round": ("↻", "2"),
     "watchdog": ("⏱", "33"),
     "halt": ("■", "31"),
+    "health": ("✚", "33"),
 }
 
 
@@ -650,6 +654,15 @@ def _load(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return loaded if isinstance(loaded, dict) else None
+
+
+def code_version() -> str:
+    """The supervisor code on disk now (this file, or the shared clone's under --shim)."""
+    digest = hashlib.sha256()
+    for path in (Path(__file__), Path(loop_models.__file__ or "")):
+        with contextlib.suppress(OSError):
+            digest.update(path.resolve().read_bytes())
+    return digest.hexdigest()[:12]
 
 
 def log(message: str) -> None:
@@ -788,6 +801,28 @@ class Supervisor:
         self.fp_at = 0.0
         self.lanes_at = 0.0
         self.wait: dict[str, Any] | None = None  # set between a --wake-on round and the next
+        self.version = code_version()
+        self.errors: list[float] = []
+        self.health_at: dict[str, float] = {}
+
+    def health(self, key: str, text: str, now: float) -> None:
+        """A throttled news entry for a fault that would otherwise only reach supervisor.log."""
+        if now - self.health_at.get(key, -HEALTH_EVERY_S) >= HEALTH_EVERY_S:
+            self.health_at[key] = now
+            news("health", text[:NOTE_MAX], ref=key)
+
+    def tick_failed(self, exc: Exception, now: float) -> None:
+        log(f"tick error: {exc!r}")
+        self.errors = [at for at in self.errors if now - at < HEALTH_WINDOW_S] + [now]
+        if len(self.errors) >= 3:
+            minutes = HEALTH_WINDOW_S // 60
+            self.health("tick-errors", f"{len(self.errors)} tick errors in {minutes} min: {exc!r}", now)
+
+    def check_version(self, now: float) -> None:
+        """Between rounds: remind the operator to restart a supervisor whose code was updated."""
+        if (found := code_version()) != self.version:
+            text = f"Supervisor runs {self.version}, disk has {found}: stop-after-round, then up"
+            self.health("version", text, now)
 
     def pin_model(self) -> None:
         """Settle the planner's model before anything starts; never the CLI's own default."""
@@ -1141,6 +1176,7 @@ class Supervisor:
             self.audit_models(now)
             self.release_lanes()
             self.log_usage()
+            self.check_version(now)
             sha = main_sha(self.herdr.run)
             breaker = after_round(
                 self.cfg, self.t, recycled=action.kind == "recycle", main_sha=sha,
@@ -1183,7 +1219,7 @@ class Supervisor:
                     if not self.step():
                         return
                 except Exception as exc:  # a probe hiccup must not orphan the round
-                    log(f"tick error: {exc!r}")
+                    self.tick_failed(exc, time.time())
                 time.sleep(self.cfg.poll_s)
 
 

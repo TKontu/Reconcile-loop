@@ -272,7 +272,10 @@ The dashboard shows state, time limit, lanes, items owed by the operator and a s
 (`j`/`k`); `s` toggles stop-after-round and `q` closes only the view. It refreshes every 3 s
 while the loop moves, every 15 s after a quiet minute and every 60 s after ten; while halted it does
 not poll at all and redraws on a key. The orchestrator fills the feed
-with `note` (at most 140 characters). A restarted supervisor adopts the open round rather than
+with `note` (at most 140 characters). The supervisor adds `health` entries, at most one of each
+kind an hour: three tick errors within 15 minutes, which would otherwise only reach
+`supervisor.log`, and supervisor code on disk that differs from the running copy (an update, or a
+`--shim` clone moved on), a reminder to `stop-after-round` and `up` again. A restarted supervisor adopts the open round rather than
 starting another. `run` refuses if another Claude session is working in the checkout
 (`--allow-other` overrides), if `HALT` exists, or if another supervisor holds the lock. The
 operator's loop-manager session does not count: name its Herdr agent `loop-manager-<repo>` (or
