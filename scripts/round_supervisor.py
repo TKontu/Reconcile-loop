@@ -52,6 +52,7 @@ import tty
 import urllib.request
 import uuid
 import zoneinfo
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,13 +70,31 @@ def project_config(root: Path = ROOT) -> dict[str, Any]:
         return {}
 
 
+def _load(name: str) -> Any:
+    """scripts/<name>.py, beside this file: loop_models (the role/model table) or lanes."""
+    path = Path(__file__).resolve().with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod  # dataclasses look their module up there
+    spec.loader.exec_module(mod)
+    return mod
+
+
+loop_models = _load("loop_models")
+_LANES = _load("lanes")
+LIMIT_RE = _LANES.LIMIT_RE  # one wording list for the planner's screen and lane logs
+short_slug = _LANES.short_slug  # one naming rule for planner, loop and lane tabs (Herdr's 32 chars)
+HERDR_NAME_MAX, SLUG_MAX = _LANES.HERDR_NAME_MAX, _LANES.SLUG_MAX
+
+
 def repo_names(root: Path, config: dict[str, Any]) -> dict[str, str]:
     """Herdr agent names are global across projects, so every name carries this repo's slug.
 
-    The slug is `[supervisor] name` from .agent/config.toml, else the checkout's directory name.
+    The slug is `[supervisor] name` from .agent/config.toml, else the checkout's directory name,
+    shortened to fit Herdr's 32-character limit (see :func:`short_slug`).
     """
-    raw = str(config.get("supervisor", {}).get("name") or root.name)
-    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "repo"
+    slug = short_slug(str(config.get("supervisor", {}).get("name") or root.name))
     return {
         "slug": slug,
         "agent": f"round-planner-{slug}",
@@ -106,20 +125,6 @@ BRANCH = CONFIG.get("project", {}).get("default_branch", "main")
 # [supervisor] permission_mode in .agent/config.toml to choose another mode.
 PERMISSION_MODE = str(CONFIG.get("supervisor", {}).get("permission_mode") or "auto")
 PLANNER_KINDS = ("claude", "codex", "opencode", "agy")
-
-
-def _load(name: str) -> Any:
-    """scripts/<name>.py, beside this file: loop_models (the role/model table) or lanes."""
-    path = Path(__file__).resolve().with_name(f"{name}.py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod  # dataclasses look their module up there
-    spec.loader.exec_module(mod)
-    return mod
-
-
-loop_models = _load("loop_models")
 
 
 def planner_arguments(
@@ -163,7 +168,6 @@ def planner_arguments(
 
 
 PROJECT_LOGS = Path.home() / ".claude" / "projects" / re.sub(r"[/.]", "-", str(ROOT))
-LIMIT_RE = _load("lanes").LIMIT_RE  # one wording list for the planner's screen and lane logs
 RESET_IN_RE = re.compile(r"\bresets? in ((?:\d+(?:\.\d+)?[dhms])+)", re.I)
 RESET_AT_RE = re.compile(
     r"\b(?:resets?|continue automatically)(?: at| on)? "
@@ -198,7 +202,7 @@ decisions in HANDOFF.md.
   python3 {lanes} recorded <lane> --note "<round, PR>". Lanes still running stay carried.
 - Live or long work runs only as Herdr lanes, started with
   python3 {lanes} start <lane> --cwd <lane worktree> (--cmd <script> | --agent <kind>
-  [--role increment|watch] [--model <model>]), which names the agent and tab
+  [--role increment|review|watch] [--model <model>]), which names the agent and tab
   {lane_prefix}<lane> in this workspace, refuses duplicates and records pid, log and exit code;
   never create a Herdr workspace. Never wait for a lane to finish: carry
   it in HANDOFF.md and end the round. Never relaunch, duplicate or take over a carried lane; each
@@ -615,6 +619,11 @@ NOTE_MAX = 140
 FEED_KINDS = ("result", "issue", "decision", "open", "ruling", "round", "watchdog", "halt", "health")
 HEALTH_WINDOW_S = 15 * 60  # this many seconds hold 3 tick errors: a storm, not a hiccup
 HEALTH_EVERY_S = 60 * 60  # at most one health entry of each kind an hour
+LANES_HELD_S = 24 * 60 * 60  # a lane worktree held this long is reported, once a day
+# Holds that clear on their own (an open PR, a live or carried lane, a busy shell); the others wait
+# on someone (raw data to move, uncommitted or unpushed work, no PR) and are what piles up.
+SELF_CLEARING_HOLDS = ("open-pr", "lane ", "carried", "busy", "active")
+HOLD_RE = re.compile(r"hold (/\S+) \((?:[^)]*)\): (.+)")
 NOTE_KINDS = ("result", "issue", "decision", "open", "ruling", "stage")
 WAKE_AFTER_DEFAULT = "90m"
 MAIN_PATH_RE = re.compile(
@@ -804,10 +813,11 @@ class Supervisor:
         self.version = code_version()
         self.errors: list[float] = []
         self.health_at: dict[str, float] = {}
+        self.held_since: dict[str, float] = {}  # lane worktree -> when cleanup first held it
 
-    def health(self, key: str, text: str, now: float) -> None:
+    def health(self, key: str, text: str, now: float, every: float = HEALTH_EVERY_S) -> None:
         """A throttled news entry for a fault that would otherwise only reach supervisor.log."""
-        if now - self.health_at.get(key, -HEALTH_EVERY_S) >= HEALTH_EVERY_S:
+        if now - self.health_at.get(key, -every) >= every:
             self.health_at[key] = now
             news("health", text[:NOTE_MAX], ref=key)
 
@@ -936,11 +946,13 @@ class Supervisor:
         log(f"adopted round {cur['round']} session={self.session}")
         return True
 
-    def release_lanes(self) -> None:
+    def release_lanes(self, now: float) -> None:
         """Release finished lanes between rounds in code, not only when a round remembers to.
 
         lanes.py cleanup holds anything uncertain (carried, running, open PR, dirty, unpushed, busy,
-        raw data); only what it actually removed or closed is logged.
+        raw data); only what it actually removed or closed is logged. A worktree held for a reason
+        that waits on someone (raw data, uncommitted work, no PR) for over a day gets a daily
+        `health` entry, so held lanes do not pile up unseen.
         """
         mod = _lanes_module()
         if mod is None:
@@ -954,6 +966,20 @@ class Supervisor:
         for line in report:
             if line.startswith(("removed ", "closed tab ")):
                 log(f"lane cleanup: {line}")
+        self.note_held(report, now)
+
+    def note_held(self, report: Sequence[str], now: float) -> None:
+        held = {}
+        for line in report:
+            if (m := HOLD_RE.fullmatch(line)) and not m[2].startswith(SELF_CLEARING_HOLDS):
+                held[m[1]] = m[2].split()[0].rstrip(":")
+        self.held_since = {p: self.held_since.get(p, now) for p in held}
+        old = [p for p, since in self.held_since.items() if now - since >= LANES_HELD_S]
+        if old:
+            counts = Counter(held[p] for p in old)
+            why = ", ".join(f"{n} {reason}" for reason, n in counts.most_common())
+            text = f"{len(old)} lane worktrees held over 24 h ({why}); lanes.py cleanup names them"
+            self.health("lanes-held", text, now, every=LANES_HELD_S)
 
     def log_usage(self) -> None:
         """One row per round in gpuqueue's cloud-usage ledger (POST <GQ_URL>/usage/cloud), when
@@ -1174,7 +1200,7 @@ class Supervisor:
             wake = wait_of(sentinel, now) if sentinel and sentinel.get("wake_on") else None
             self.end_session()
             self.audit_models(now)
-            self.release_lanes()
+            self.release_lanes(now)
             self.log_usage()
             self.check_version(now)
             sha = main_sha(self.herdr.run)

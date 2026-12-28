@@ -37,6 +37,7 @@ operator_paths = []   # extra locked paths; .agent/config.toml, .claude/* and th
 # usage_url = "http://127.0.0.1:8800/usage/cloud"   # one token row per round (gpuqueue; or set GQ_URL)
 # lane_harnesses = ["agy", "codex", "claude", "opencode"]   # executor preference; next one on a limit
 # manager_names = ["loop-manager-my-repo"]           # sessions that never block `run`
+# review_allow = ["scripts/gate.sh"]   # more command prefixes an agy review may run (loop_models)
 #
 # [supervisor.harness_commands]   # launch templates; {worktree}, {task}, {model} are filled in
 # agy = 'agy --model {model} --mode auto --dangerously-skip-permissions -p "{task}"'

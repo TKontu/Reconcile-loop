@@ -99,7 +99,10 @@ python3 $L cleanup           # dry run; --go acts
   open. It holds and reports anything carried, dirty, unpushed, busy, without a PR or still live,
   and a tree holding non-empty ignored data (`raw-store`), which `git worktree remove` would
   delete; the hold names the path and its size, so it can be moved out before the next sweep.
-  Untracked launchers, caches and main-checkout copies (`.env`, `HANDOFF.md`) are deleted
+  Cargo's `target/` beside a `Cargo.toml`, `node_modules` and tool caches are build output, not
+  data, and never hold a tree. A finished lane that ran outside every worktree (a gate or data
+  dir, all its panes in the record's cwd) has its tab closed. Untracked launchers (`run.sh`, `run2.sh`,
+  `*_runner.sh`), caches and main-checkout copies (`.env`, `HANDOFF.md`) are deleted
   first and never count as dirty, so a lane's `.env` must stay a copy: keep lane-specific settings
   in the lane's launcher or record, never only in that file. A `recorded` lane is released even when HANDOFF.md still carries
   it, and its detached or PR-less tree once nothing in it is uncommitted or unpushed.
@@ -157,7 +160,15 @@ The supervisor reads `.agent/config.toml`: `[project] default_branch` (default `
 optional `[supervisor] permission_mode` (default `auto`). Unattended sessions cannot answer
 approval dialogs. Planners and `lanes.py start --agent` lanes start with the same flags from one
 table (`UNATTENDED` in `scripts/loop_models.py`): Claude `--permission-mode <mode>`, Codex
-`--approve-for-me`, agy `--mode auto --dangerously-skip-permissions`, opencode `--auto`. Claude's
+`--approve-for-me`, agy `--mode auto --dangerously-skip-permissions`, opencode `--auto`. An agy
+review lane (`loop_models.py run agy --role review`, or `lanes.py start --agent agy --role review`) is the exception: it starts in `accept-edits`
+mode with a command allow list (read, build, test, `gq`; `REVIEW_ALLOW` plus
+`[supervisor] review_allow`) and denials for writes to GitHub and branch moves, never with
+`--dangerously-skip-permissions`, which a Claude planner's auto mode refuses to launch. agy
+matches rules as command-line prefixes, so the list guards against mistakes, not a determined
+agent (`python3` or a chained command runs anything), and accept-edits still lets it edit files in
+its checkout (start it in a detached review worktree); the token and keys a lane holds are the hard
+limit. Claude's
 auto mode still asks after 3 blocked actions in a row or 20 in total, and for protected paths such
 as `.claude/`; the watchdog refuses a dialog left open for 5 minutes (`blocked_s`) and tells the
 planner to do it another way. Print-mode Claude lanes add `--permission-prompts none`, so nothing
@@ -275,7 +286,10 @@ not poll at all and redraws on a key. The orchestrator fills the feed
 with `note` (at most 140 characters). The supervisor adds `health` entries, at most one of each
 kind an hour: three tick errors within 15 minutes, which would otherwise only reach
 `supervisor.log`, and supervisor code on disk that differs from the running copy (an update, or a
-`--shim` clone moved on), a reminder to `stop-after-round` and `up` again. A restarted supervisor adopts the open round rather than
+`--shim` clone moved on), a reminder to `stop-after-round` and `up` again. Once a day it also
+reports lane worktrees that cleanup has held for over 24 hours for a reason that waits on someone
+(raw data to move, uncommitted or unpushed work, no PR). Herdr names are at most 32 characters, so
+a slug longer than 18 is cut and given a 4-hex hash tail. A restarted supervisor adopts the open round rather than
 starting another. `run` refuses if another Claude session is working in the checkout
 (`--allow-other` overrides), if `HALT` exists, or if another supervisor holds the lock. The
 operator's loop-manager session does not count: name its Herdr agent `loop-manager-<repo>` (or

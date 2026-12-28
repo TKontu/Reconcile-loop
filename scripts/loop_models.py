@@ -172,6 +172,53 @@ UNATTENDED = {  # one place: a planner and an agent lane both start this way, so
 }
 
 
+# A review lane reads, builds and runs tests; it never needs every permission. agy starts it with
+# this allow list instead of --dangerously-skip-permissions, which a Claude planner's auto mode
+# refuses to launch ("Undermining Oversight"). agy matches a rule as a prefix of the whole command
+# line: a trailing * never matches; a denied command is refused and the run goes on, but one not
+# allowed ends a headless run with no output, so the allow list is broad. It guards against
+# mistakes, not a determined agent: python3 or a chained command (`git log && ...`) runs anything.
+# The hard limit is the token and keys the lane holds.
+REVIEW_ALLOW = (
+    "git", "gh", "rg", "grep", "egrep", "sed", "awk", "cat", "head", "tail", "wc", "ls", "find",
+    "diff", "sort", "uniq", "cut", "tr", "jq", "file", "stat", "du", "tree", "echo", "printf", "pwd",
+    "which", "env", "timeout", "nproc", "date", "test", "true", "cd", "realpath", "readlink", "basename", "dirname",
+    "sha256sum", "python3", "python", "uv", "pytest", "ruff", "mypy", "cargo", "rustc", "npm",
+    "npx", "node", "make", "cmake", "ctest", "go", "gq",
+)  # fmt: skip  # env and timeout can wrap a denied command; reviews use them to read and to time-box
+REVIEW_DENY = (  # what a reviewer must never do: write to GitHub or move a branch
+    "gh pr merge", "gh pr comment", "gh pr review", "gh pr close", "gh pr edit", "gh pr ready",
+    "gh pr create", "gh pr reopen", "gh pr update-branch", "gh pr revert", "gh pr lock",
+    "gh pr unlock", "gh issue", "gh api", "gh release", "gh repo", "gh workflow", "gh run",
+    "gh label", "gh secret", "gh variable", "gh gist", "gh cache", "gh ruleset", "git push",
+    "git commit", "git merge", "git rebase", "git reset", "git checkout", "git switch",
+    "git branch", "git tag", "git worktree", "git clean", "git stash", "git -C",
+)  # fmt: skip
+REVIEW_FLAGS = ("--dangerously-skip-permissions", "--mode", "--sandbox")
+
+
+def review_settings(extra: Sequence[str] = ()) -> str:
+    """agy --settings for a review lane: the allow list plus [supervisor] review_allow."""
+    allow = [f"command({c})" for c in (*REVIEW_ALLOW, *extra)]
+    deny = [f"command({c})" for c in REVIEW_DENY]
+    return json.dumps({"permissions": {"allow": allow, "deny": deny}}, separators=(",", ":"))
+
+
+def review_args(extra: Sequence[str] = ()) -> list[str]:
+    """The permission flags of every agy review, whichever way it starts (run or a lane)."""
+    return ["--mode", "accept-edits", "--settings", review_settings(extra)]
+
+
+def review_allow(root: Path = ROOT) -> list[str]:
+    """[supervisor] review_allow: more command prefixes a project's reviews need (e.g. a gate)."""
+    try:
+        config = tomllib.loads((root / ".agent" / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return []
+    extra = config.get("supervisor", {}).get("review_allow", [])
+    return [extra] if isinstance(extra, str) else [str(c) for c in extra]
+
+
 def unattended_args(harness: str, permission_mode: str = "") -> list[str]:
     """The flags that start this harness without approval dialogs."""
     args = list(UNATTENDED[harness])
@@ -222,8 +269,15 @@ def _named(harness: str, args: Sequence[str]) -> list[tuple[str, str]]:
     return found
 
 
-def command(table: Table, harness: str, role: str, wanted: str, args: Sequence[str]) -> list[str]:
-    """The full command line for ``run``; the caller may not name a model or settings again."""
+def command(
+    table: Table, harness: str, role: str, wanted: str, args: Sequence[str],
+    allow: Sequence[str] = (),
+) -> list[str]:  # fmt: skip
+    """The full command line for ``run``; the caller may not name a model or settings again.
+
+    An agy review gets its permissions here (accept-edits and :func:`review_settings`), so the
+    caller passes no permission flag.
+    """
     clash = [flag for flag, _ in _named(harness, args)]
     clash += [a for a in _own_flags(args) if a.split("=", 1)[0] in ("--settings", "--profile")]
     if harness == "codex":
@@ -231,7 +285,12 @@ def command(table: Table, harness: str, role: str, wanted: str, args: Sequence[s
         clash += ["-c profile" for key, _ in _settings(args) if key == "profile"]
     if clash:
         raise ModelError(f"{clash[0]}: give the model to `run --model`, before the --")
+    review = harness == "agy" and role == "review"
+    if review and (flags := [a for a in _own_flags(args) if a.split("=", 1)[0] in REVIEW_FLAGS]):
+        raise ModelError(f"{flags[0]}: an agy review runs with its own allow list; drop the flag")
     pinned = launch_args(table, harness, resolve(table, harness, role, wanted), role)
+    if review:
+        pinned += review_args(allow)
     sub = 1 if harness in ("codex", "opencode") and args and args[0] in ("exec", "run") else 0
     return [harness, *args[:sub], *pinned, *args[sub:]]
 
@@ -274,6 +333,12 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
         lines += [
             "  Cross-model review: review each lane's work on another harness than the one that",
             f"  built it ({python} scripts/loop_models.py reviewer <builder harness> names it).",
+            f"  Start it with {python} scripts/loop_models.py run <harness> --role review -- <flags>",
+            '  "<task>" > <verdict file>. agy: -p and no permission flag (it gets a read, build and',
+            "  test allow list; no push, merge or PR comment); Claude and Codex: their usual print",
+            "  and unattended flags (Codex: exec). If it cannot start or is refused,",
+            "  review on the builder's family and record it: note --kind issue --text \"cross-model",
+            '  review fell back: <why>" --ref <PR>.',
         ]
     for harness, roles in table.items():
         wanted = ("increment", "review", "watch")
@@ -515,7 +580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(harness, model)
             return 0
         if args.action == "run":
-            line = command(table, args.harness, args.role, args.model, passed)
+            line = command(table, args.harness, args.role, args.model, passed, review_allow())
             os.execvp(line[0], line)
         since = time.time() - args.hours * 3600
         bad = [f"{m} x{n} in {w}" for m, w, n in audit(table, since, lanes=lane_paths(ROOT))]
