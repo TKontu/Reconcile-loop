@@ -137,7 +137,7 @@ def _run(cmd: Sequence[str]) -> tuple[int, str]:
 
 
 def view(pr: int, run: Run) -> dict[str, Any]:
-    fields = "state,isDraft,mergeable,headRefOid,baseRefName,statusCheckRollup"
+    fields = "state,isDraft,mergeable,headRefOid,baseRefName,changedFiles,statusCheckRollup"
     rc, out = run(["gh", "pr", "view", str(pr), "--json", fields])
     if rc:
         raise GuardError(f"gh pr view {pr} failed: {out[:300]}")
@@ -150,12 +150,20 @@ def view(pr: int, run: Run) -> dict[str, Any]:
     return record
 
 
-def changed_files(pr: int, run: Run) -> list[str]:
-    """Every changed path (`gh pr view --json files` may cap the list)."""
-    rc, out = run(["gh", "pr", "diff", str(pr), "--name-only"])
+def changed_files(pr: int, expected: Any, run: Run) -> list[str]:
+    """Every changed path, or a refusal when the list does not match the PR's own file count.
+
+    `gh pr view --json files` may cap the list and `gh pr diff` fails past 20000 diff lines. The
+    files API has neither limit but stops at 3000 files without an error, hence the count.
+    """
+    endpoint = f"repos/{{owner}}/{{repo}}/pulls/{pr}/files"
+    rc, out = run(["gh", "api", "--paginate", endpoint, "--jq", ".[].filename"])
     if rc:
-        raise GuardError(f"gh pr diff {pr} --name-only failed: {out[:300]}")
-    return [line.strip() for line in out.splitlines() if line.strip()]
+        raise GuardError(f"gh api pulls/{pr}/files failed: {out[:300]}")
+    files = [line.strip() for line in out.splitlines() if line.strip()]
+    if len(files) != expected:
+        raise GuardError(f"listed {len(files)} changed files but the PR reports {expected}")
+    return files
 
 
 def problems(record: dict[str, Any], files: Sequence[str], head: str, policy: Policy) -> list[str]:
@@ -276,7 +284,8 @@ def guard(
         return 2
     try:
         policy = policy or load_policy()
-        record, files = view(pr, run), changed_files(pr, run)
+        record = view(pr, run)
+        files = changed_files(pr, record.get("changedFiles"), run)
         found = problems(record, files, head, policy) + ci_problems(record, policy.allow_pending)
         if policy.require_result:
             ledger = ledger or LEDGER

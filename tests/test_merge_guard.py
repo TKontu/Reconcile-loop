@@ -19,12 +19,12 @@ POLICY = mg.Policy(branch="main", method="squash", operator_paths=("docs/decisio
 
 
 class FakeGh:
-    """Answers `gh pr view` and `gh pr diff --name-only`; records every call."""
+    """Answers `gh pr view` and the paginated PR files API; records every call."""
 
     def __init__(self, files=("src/app.py",), **pr):
         self.pr = {
             "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE",
-            "headRefOid": HEAD, "baseRefName": "main", **pr,
+            "headRefOid": HEAD, "baseRefName": "main", "changedFiles": len(files), **pr,
         }  # fmt: skip
         self.files = list(files)
         self.calls = []
@@ -37,6 +37,8 @@ class FakeGh:
         if cmd[:3] == ["gh", "pr", "view"]:
             return 0, json.dumps(dict(self.pr, state="MERGED" if self.merged else self.pr["state"]))
         if cmd[:3] == ["gh", "pr", "diff"]:
+            return 1, "HTTP 406: the diff exceeded the maximum number of lines (20000)"
+        if cmd[:2] == ["gh", "api"]:
             return 0, "\n".join(self.files)
         if cmd[:3] == ["gh", "pr", "merge"]:
             self.merged = self.merge_rc == 0
@@ -81,7 +83,20 @@ class GuardTests(unittest.TestCase):
         files = [f"src/m{i}.py" for i in range(150)] + [".claude/settings.json"]
         gh = FakeGh(files=files)
         self.assertEqual(self.guard(gh), 1)
-        self.assertTrue(any(c[:3] == ["gh", "pr", "diff"] and "--name-only" in c for c in gh.calls))
+        [call] = [c for c in gh.calls if c[:2] == ["gh", "api"]]
+        self.assertIn("--paginate", call)
+        self.assertIn("repos/{owner}/{repo}/pulls/7/files", call)
+
+    def test_a_diff_too_large_for_gh_pr_diff_still_merges(self):
+        gh = FakeGh(files=[f"runs/{i}.csv" for i in range(200)])  # `gh pr diff` answers HTTP 406
+        self.assertEqual(self.guard(gh), 0)
+
+    def test_an_incomplete_or_uncounted_file_list_refuses(self):
+        for count in (3001, None):  # the files API stops at 3000 without an error
+            with self.subTest(count):
+                gh = FakeGh(files=["src/app.py"], changedFiles=count)
+                self.assertEqual(self.guard(gh), 1)
+                self.assertEqual(gh.merges(), [])
 
     def test_requires_a_full_head_sha(self):
         gh = FakeGh()

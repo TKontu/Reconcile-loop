@@ -24,6 +24,12 @@ local default branch between merges. Reassess remaining work if shared assumptio
 python3 scripts/round.py resolve ROUND A1 --outcome merged --head FULL_REVIEWED_HEAD --merge FULL_MERGE_SHA --evidence "PR review and merge references"
 ```
 
+Every check must have passed, with two recorded exceptions. A check the assignment made optional may
+be skipped or unavailable: `"required": false` in the result (confirm the assignment says so), or
+`--optional COMMAND`. A failed check needs an operator ruling: `--accept-failed COMMAND --ruling REF
+--follow-up ITEM`; it stays recorded as failed and the assignment as partial. `COMMAND` is the
+check's first argv element. Neither option changes what `merge_guard.py` accepts.
+
 The CLI checks the result head and supplied check statuses; it does not call the PR host or independently
 prove review/merge correctness. That verification belongs to this phase. If work is abandoned, confirm
 its worker has stopped and resource access ended, then record cancellation with an explanation:

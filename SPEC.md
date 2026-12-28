@@ -30,9 +30,10 @@ local round artifacts use the fixed `.agent-runs/` convention.
 
 An assignment is `assigned`, `blocked`, `result-ready`, `merged` or `cancelled`. Review findings live
 in the PR at the actual head. A repair creates a new result, preserving earlier results and requiring fresh
-review. A scope change requires explicit cancellation and a new assignment/branch. A new base needs
-a later round, after reconciling this one. Terminal assignments
-cannot be overwritten. A round remains `open` through planning, review and reconciliation; only
+review. A scope change requires explicit cancellation and a new assignment/branch. An assignment made
+after the round opened may pin a later base that contains the round's base; its spec names that base
+and its result reports it. Any other base needs a later round, after reconciling this one. Terminal
+assignments cannot be overwritten. A round remains `open` through planning, review and reconciliation; only
 successful closure makes it `closed`.
 
 A result may report `status: "blocked"` with a nonempty `reason`, assignment ID, base SHA and packet
@@ -63,8 +64,9 @@ The CLI does not execute result-provided commands or trust a PR reference as pro
 
 Before recording `merged`, the reviewer checks current PR head, independent review, complete required
 gates and merge authority. `resolve` checks the submitted head, reported check statuses and local
-merge commit existence. It cannot detect omitted checks, fabricated evidence or an incorrect PR-to-
-merge relationship. Before cancellation, stop the worker and release its mutable resources safely.
+merge commit existence. An optional check may be skipped with its reason, and a failed one accepted
+only under a named operator ruling with a follow-up item; both are recorded as such, never as passed.
+It cannot detect omitted checks, fabricated evidence or an incorrect PR-to-merge relationship. Before cancellation, stop the worker and release its mutable resources safely.
 Shared-resource coordination is a planner responsibility; no named lane implies a runtime lock.
 
 ## Reconciliation is the completion gate
