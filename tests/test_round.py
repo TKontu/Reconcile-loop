@@ -467,6 +467,96 @@ class RoundTests(unittest.TestCase):
                 ok=False,
             )
 
+    def resolve_merged(self, *extra, ok=True):
+        return self.cli(
+            "resolve", "R1", "A1", "--outcome", "merged", "--head", self.base,
+            "--merge", self.base, "--evidence", "review", *extra, ok=ok,
+        )
+
+    def test_optional_check_may_be_skipped_with_its_reason_recorded(self):
+        for required, flags, waiver in (
+            (False, (), "result required:false"),
+            (True, ("--optional", "gpu-test"), "resolve --optional gpu-test"),
+        ):
+            for status in ("skipped", "unavailable"):
+                with self.subTest(waiver=waiver, status=status):
+                    self.setUp()
+                    self.start()
+                    check = {"command": ["gpu-test", "-q"], "status": status,
+                             "evidence": "no GPU here", "required": required}  # fmt: skip
+                    self.cli("record", "R1", "--result", str(self.submit(checks=[check])))
+                    self.resolve_merged(*flags)
+                    assignment = self.manifest()["assignments"]["A1"]
+                    self.assertEqual(assignment["state"], "merged")
+                    self.assertEqual(
+                        assignment["optional_skipped"],
+                        [{"command": ["gpu-test", "-q"], "status": status,
+                          "reason": "no GPU here", "waived_by": waiver}],
+                    )  # fmt: skip
+                    self.assertNotIn("partial", assignment)
+
+    def test_optional_never_covers_a_failure_or_another_check(self):
+        self.start()
+        failed = {"command": ["gpu-test"], "status": "failed", "evidence": "log", "required": False}
+        self.cli("record", "R1", "--result", str(self.submit(checks=[failed])))
+        self.resolve_merged("--optional", "gpu-test", ok=False)
+        skipped = {"command": ["unit"], "status": "skipped", "evidence": "log"}
+        self.cli("record", "R1", "--result", str(self.submit(checks=[skipped])))
+        self.resolve_merged("--optional", "gpu-test", ok=False)
+        self.assertEqual(self.manifest()["assignments"]["A1"]["state"], "result-ready")
+
+    def test_accepted_failure_needs_ruling_and_follow_up_and_stays_failed(self):
+        self.start()
+        failed = {"command": ["accuracy"], "status": "failed", "evidence": "4.2 % against 2 %"}
+        self.cli("record", "R1", "--result", str(self.submit(checks=[failed])))
+        accept = ("--accept-failed", "accuracy")
+        for flags in (
+            (), accept, (*accept, "--ruling", "D-7"), (*accept, "--follow-up", "TASK-9"),
+            (*accept, "--ruling", " ", "--follow-up", "TASK-9"),
+            ("--accept-failed", "other", "--ruling", "D-7", "--follow-up", "TASK-9"),
+        ):  # fmt: skip
+            with self.subTest(flags):
+                self.resolve_merged(*flags, ok=False)
+                self.assertEqual(self.manifest()["assignments"]["A1"]["state"], "result-ready")
+        self.resolve_merged(*accept, "--ruling", "D-7", "--follow-up", "TASK-9")
+        assignment = self.manifest()["assignments"]["A1"]
+        self.assertEqual((assignment["state"], assignment["partial"]), ("merged", True))
+        self.assertEqual(
+            assignment["failed_accepted"],
+            [{"command": ["accuracy"], "status": "failed", "evidence": "4.2 % against 2 %",
+              "accepted_by_ruling": "D-7", "follow_up": "TASK-9"}],
+        )  # fmt: skip
+
+    def test_accept_failed_does_not_cover_a_skipped_check(self):
+        self.start()
+        skipped = {"command": ["accuracy"], "status": "skipped", "evidence": "no data"}
+        self.cli("record", "R1", "--result", str(self.submit(checks=[skipped])))
+        self.resolve_merged(
+            "--accept-failed", "accuracy", "--ruling", "D-7", "--follow-up", "TASK-9", ok=False
+        )
+
+    def test_result_may_be_pinned_at_a_descendant_of_the_round_base(self):
+        self.start()
+        self.git("commit", "-q", "--allow-empty", "-m", "main moved on")
+        later = self.git("rev-parse", "HEAD")
+        self.cli("record", "R1", "--result", str(self.submit(base_sha=later)))
+        self.resolve_merged()
+        self.assertEqual(self.manifest()["assignments"]["A1"]["state"], "merged")
+
+    def test_result_base_must_descend_from_the_round_base(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "round base")
+        older = self.base
+        self.start()
+        self.git("checkout", "-q", "-b", "side", older)
+        self.git("commit", "-q", "--allow-empty", "-m", "sibling")
+        sibling = self.git("rev-parse", "HEAD")
+        for base in (older, sibling, "side", None):
+            with self.subTest(base):
+                rejected = self.cli(
+                    "record", "R1", "--result", str(self.submit(base_sha=base)), ok=False
+                )
+                self.assertIn("base mismatch", rejected.stderr)
+
     def test_close_rejects_unresolved_work(self):
         self.start()
         self.cli(
