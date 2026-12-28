@@ -6,11 +6,21 @@ to it. It is read-only towards round work.
 
 ## Start
 
-1. Read the project's AGENTS.md and run [takeoff](takeoff.md) for orientation, selecting no work.
-2. Read the loop, read-only, from the project root:
+1. Take over the loop's management from this pane:
 
    ```sh
-   python3 scripts/round_supervisor.py status
+   python3 scripts/round_supervisor.py manager take
+   ```
+
+   It records this pane as the loop manager in `.agent-runs/loop-manager/owner.json`, tells the
+   previous manager (Claude or agy, any pane) to hand over and stop, and prints the loop's status.
+   Name a previous manager the record does not know with `--from <pane>`. Steering commands
+   (`up`, `stop`, `clear-halt`, `note`, ...) are refused from a replaced manager's pane, so
+   the takeover holds even if the old session never answers.
+2. Read the project's AGENTS.md and run [takeoff](takeoff.md) for orientation, selecting no work.
+3. Read the loop, read-only, from the project root:
+
+   ```sh
    python3 scripts/lanes.py status
    tail -20 .agent-runs/supervisor/news.jsonl
    tail -5 .agent-runs/supervisor/supervisor.log
@@ -18,18 +28,22 @@ to it. It is read-only towards round work.
    ```
 
    Also read HANDOFF.md (owed items, carried lanes, next action) and the open PRs.
-3. Read your own previous handoff, `.agent-runs/loop-manager/HANDOFF.md`, if present: the standing
-   watch, delivery state of rulings, what the operator owes and the watch-points. Check that its
-   "on the default branch" claims still hold.
-4. If a watch is standing, re-arm exactly one recurring check (for example a cron-style schedule in
-   your agent) at the longest interval that meets the operator's need (15 min or longer when idle)
-   and confirm only one exists. Keep the session short-lived: wake, do one check, update your
-   handoff, and stop. Do not stay in a polling loop between checks.
-5. Brief in at most ten lines: loop state and stage, what merged, what is carried, what the operator
+4. Read the manager handoff, `.agent-runs/loop-manager/HANDOFF.md`, if present: the standing
+   watch, delegations, what the operator owes and the watch-points. A predecessor that was just
+   told to hand over may still be writing it; read it again if it changes in the next few minutes.
+   Check that its "on the default branch" claims still hold.
+5. If a supervisor `run` is alive, take over watching it without being asked: arm the standing
+   watch the handoff names, or the [standing watch](#standing-watch) below if there is none. Arm
+   exactly one recurring check (for example a cron-style schedule in your agent) at the longest
+   interval that meets the operator's need (15 min or longer when idle) and confirm only one exists.
+   Keep the session short-lived: wake, do one check, update your handoff, and stop. Do not stay in
+   a polling loop between checks.
+6. Brief in at most ten lines: loop state and stage, what merged, what is carried, what the operator
    owes, what is not ready and why. Mark each claim observed or recorded. Then stop and wait. Do not
-   start the loop unless the operator asks.
+   start a stopped loop unless the operator asks.
 
-At handoff, rewrite `.agent-runs/loop-manager/HANDOFF.md` with the same four topics.
+Hand over with [manager-handoff](manager-handoff.md); it is separate from the loop's own
+[handoff](handoff.md) and never touches HANDOFF.md.
 
 ## Boundary
 
@@ -51,7 +65,9 @@ At handoff, rewrite `.agent-runs/loop-manager/HANDOFF.md` with the same four top
 
 When the operator asks you to keep the loop running, write the watch down in your handoff and run
 one recurring check at the longest interval that meets the operator's need (15 min or longer when
-idle). Each check reads only `round_supervisor.py status`, news lines added since the previous
+idle). Each check starts with `python3 scripts/round_supervisor.py manager check`: when it exits
+non-zero, another session manages the loop, so cancel your recurring check and end. Then it reads
+only `round_supervisor.py status`, news lines added since the previous
 check, changed open PRs and the supervisor's `run` process. Skip unchanged things and do not
 re-read full logs or HANDOFF.md every check; the supervisor already wakes on rulings and `--wake-on`
 paths, so the watch exists for what it cannot see. Restart the loop without asking

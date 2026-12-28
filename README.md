@@ -81,7 +81,8 @@ one-question consultation that nothing in the workflow starts.
 Herdr pane it starts a fresh Claude Code session per round, waits for a validated handoff, then
 starts the next. A watchdog nudges or replaces a stuck round, turns repeated failure into a diagnosing round, and never approves a dialog; see its "Running unattended" checklist.
 `python3 scripts/round_supervisor.py up --for 8h` opens the loop and a dashboard;
-`/loop-manager` (`$loop-manager` in Codex) watches it from another session.
+`/loop-manager` (`$loop-manager` in Codex) takes over watching it from another session, and
+`/manager-handoff` hands that job on.
 [`scripts/lanes.py`](.agent/supervisor.md#live-work) starts long work in lanes that outlive a
 round, reports which have finished or died, and releases finished lanes' tabs and worktrees by rule.
 [`scripts/loop_models.py`](.agent/supervisor.md#models) holds one table of models per role: the

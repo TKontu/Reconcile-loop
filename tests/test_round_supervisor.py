@@ -872,6 +872,128 @@ class HerdrTests(unittest.TestCase):
         self.assertIn(f"ROUND_SUPERVISOR_ROOT={rs.ROOT}", calls[0])
 
 
+class ManagerTests(unittest.TestCase):
+    """One loop manager at a time: take, check, release, and replaced panes refused."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        for name in ("STATE", "ROOT"):
+            patcher = mock.patch.object(rs, name, self.tmp)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sent = []
+
+    def herdr(self, *panes):
+        sent = self.sent
+
+        class Recording(FakeHerdr):
+            def __init__(self, agents):
+                super().__init__(agents)
+                self.run = lambda cmd, _t: sent.append(cmd) or (0, "{}")
+
+        return Recording([{"pane_id": p, "agent": kind, "agent_session": {"value": f"s-{p}"}}
+                          for p, kind in panes])  # fmt: skip
+
+    def take(self, pane, herdr, **kw):
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": pane}), contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = rs.manager_take(herdr, now=T0, **kw)
+        return rc, out.getvalue()
+
+    def as_pane(self, pane, fn, *a):
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": pane}), contextlib.redirect_stdout(io.StringIO()) as out:
+            return fn(*a), out.getvalue()
+
+    def test_the_first_manager_is_recorded_without_telling_anyone(self):
+        rc, out = self.take("w1:p1", self.herdr(("w1:p1", "agy")))
+        self.assertEqual(rc, 0)
+        owner = rs.manager_owner()
+        self.assertEqual((owner["pane"], owner["harness"], owner["session"]), ("w1:p1", "agy", "s-w1:p1"))
+        self.assertEqual(self.sent, [])
+        self.assertIn("you manage this loop", out)
+
+    def test_a_takeover_tells_the_old_manager_and_fences_it(self):
+        self.take("w1:p1", self.herdr(("w1:p1", "claude")))
+        herdr = self.herdr(("w1:p1", "claude"), ("w1:p9", "agy"))
+        self.take("w1:p9", herdr)
+        owner = rs.manager_owner()
+        self.assertEqual(owner["pane"], "w1:p9")
+        self.assertEqual(owner["replaced"][0]["pane"], "w1:p1")
+        self.assertEqual(owner["replaced"][0]["harness"], "claude")
+        self.assertEqual(self.sent[0][:4], ["herdr", "agent", "prompt", "w1:p1"])
+        self.assertIn("manager-handoff", self.sent[0][4])
+        self.assertIn("took over from pane w1:p1", (self.tmp / "news.jsonl").read_text())
+        self.assertEqual(self.as_pane("w1:p1", rs.manager_check)[0], 3)
+        self.assertEqual(self.as_pane("w1:p9", rs.manager_check)[0], 0)
+        self.assertIn("refusing", self.as_pane("w1:p1", rs.replaced_here, herdr)[0])
+        self.assertEqual(self.as_pane("w1:p9", rs.replaced_here, herdr)[0], "")
+        self.assertEqual(self.as_pane("w1:p5", rs.replaced_here, herdr)[0], "")
+        shell_only = self.herdr(("w1:p9", "agy"))  # the old pane now holds a plain shell
+        self.assertEqual(self.as_pane("w1:p1", rs.replaced_here, shell_only)[0], "")
+
+    def test_a_dead_old_manager_is_not_prompted_and_can_be_named(self):
+        self.take("w1:p9", self.herdr(("w1:p9", "agy")), old_pane="w1:p3")
+        self.assertEqual(self.sent, [])
+        self.assertEqual(rs.manager_owner()["replaced"][0]["pane"], "w1:p3")
+        self.assertIn("no longer running", (self.tmp / "news.jsonl").read_text())
+
+    def test_taking_back_a_pane_clears_its_fence(self):
+        self.take("w1:p1", self.herdr(("w1:p1", "agy")))
+        self.take("w1:p2", self.herdr(("w1:p1", "agy"), ("w1:p2", "agy")))
+        self.take("w1:p1", self.herdr(("w1:p1", "agy"), ("w1:p2", "agy")))
+        owner = rs.manager_owner()
+        self.assertEqual(owner["pane"], "w1:p1")
+        self.assertEqual([r["pane"] for r in owner["replaced"]], ["w1:p2"])
+
+    def test_release_and_the_owner_counts_as_manager(self):
+        self.take("w1:p1", self.herdr(("w1:p1", "agy")))
+        self.assertTrue(rs.is_manager({"pane_id": "w1:p1", "name": None}, {}, rs.NAMES))
+        self.assertFalse(rs.is_manager({"pane_id": "w1:p2", "name": None}, {}, rs.NAMES))
+        self.as_pane("w1:p1", rs.manager_release)
+        self.assertEqual(rs.manager_owner()["pane"], "")
+        self.assertEqual(self.as_pane("w1:p1", rs.manager_check)[0], 3)
+
+    def test_main_refuses_steering_from_a_replaced_manager(self):
+        self.take("w1:p1", self.herdr(("w1:p1", "agy")))
+        self.take("w1:p2", self.herdr(("w1:p1", "agy"), ("w1:p2", "agy")))
+        herdr = self.herdr(("w1:p1", "agy"), ("w1:p2", "agy"))
+        with mock.patch.object(rs, "Herdr", lambda: herdr), mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}), \
+                contextlib.redirect_stderr(io.StringIO()):  # fmt: skip
+            self.assertEqual(rs.main(["stop"]), 3)
+        self.assertFalse((self.tmp / "STOP").exists())
+        with mock.patch.object(rs, "Herdr", lambda: herdr), mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}):
+            self.assertEqual(rs.main(["stop"]), 0)
+        self.assertTrue((self.tmp / "STOP").exists())
+
+
+class TimedWaitRestartTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        patcher = mock.patch.object(rs, "STATE", self.tmp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_timed_wait_survives_a_restart_and_rounds_keep_counting(self):
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        sup.t = rs.Tracker(round=5)
+        (self.tmp / "STOP").touch()
+        route = rs.Action("wait", "operator merge owed", cause="operator-merge-owed", until=rs.time.time() + 3600)
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(rs.Herdr, "notify", lambda *_a: None):
+            self.assertFalse(sup.wait_until(route))  # stopped mid-wait
+        saved = json.loads((self.tmp / "wait.json").read_text())
+        self.assertEqual((saved["round"], saved["cause"]), (5, "operator-merge-owed"))
+        rs._dump(self.tmp / "current.json", {"round": 5})
+        again = rs.Supervisor(CFG, (), FakeHerdr([]))
+        self.assertEqual(again.last_round(), 5)
+        resumed = again.resume_timed_wait(rs.time.time())
+        self.assertEqual((resumed.kind, resumed.cause), ("wait", "operator-merge-owed"))
+        self.assertIsNone(again.resume_timed_wait(saved["until"] + 1))  # a wait that ran out
+        self.assertFalse((self.tmp / "wait.json").exists())
+
+
 class RepoNameTests(unittest.TestCase):
     """Herdr names are global, so two repos' loops must never share one."""
 
