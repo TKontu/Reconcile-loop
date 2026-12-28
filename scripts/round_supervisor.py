@@ -70,17 +70,22 @@ def project_config(root: Path = ROOT) -> dict[str, Any]:
         return {}
 
 
-HERDR_NAME_MAX = 32  # Herdr refuses a longer agent name with invalid_agent_name
-SLUG_MAX = HERDR_NAME_MAX - len("round-planner-")  # the longest name built on the slug
+def _load(name: str) -> Any:
+    """scripts/<name>.py, beside this file: loop_models (the role/model table) or lanes."""
+    path = Path(__file__).resolve().with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod  # dataclasses look their module up there
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def short_slug(raw: str) -> str:
-    """A lowercase slug that fits every derived Herdr name; a long one keeps a 4-hex hash tail."""
-    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "repo"
-    if len(slug) <= SLUG_MAX:
-        return slug
-    tail = hashlib.sha1(slug.encode()).hexdigest()[:4]
-    return f"{slug[: SLUG_MAX - 5].rstrip('-')}-{tail}"
+loop_models = _load("loop_models")
+_LANES = _load("lanes")
+LIMIT_RE = _LANES.LIMIT_RE  # one wording list for the planner's screen and lane logs
+short_slug = _LANES.short_slug  # one naming rule for planner, loop and lane tabs (Herdr's 32 chars)
+HERDR_NAME_MAX, SLUG_MAX = _LANES.HERDR_NAME_MAX, _LANES.SLUG_MAX
 
 
 def repo_names(root: Path, config: dict[str, Any]) -> dict[str, str]:
@@ -120,20 +125,6 @@ BRANCH = CONFIG.get("project", {}).get("default_branch", "main")
 # [supervisor] permission_mode in .agent/config.toml to choose another mode.
 PERMISSION_MODE = str(CONFIG.get("supervisor", {}).get("permission_mode") or "auto")
 PLANNER_KINDS = ("claude", "codex", "opencode", "agy")
-
-
-def _load(name: str) -> Any:
-    """scripts/<name>.py, beside this file: loop_models (the role/model table) or lanes."""
-    path = Path(__file__).resolve().with_name(f"{name}.py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod  # dataclasses look their module up there
-    spec.loader.exec_module(mod)
-    return mod
-
-
-loop_models = _load("loop_models")
 
 
 def planner_arguments(
@@ -177,7 +168,6 @@ def planner_arguments(
 
 
 PROJECT_LOGS = Path.home() / ".claude" / "projects" / re.sub(r"[/.]", "-", str(ROOT))
-LIMIT_RE = _load("lanes").LIMIT_RE  # one wording list for the planner's screen and lane logs
 RESET_IN_RE = re.compile(r"\bresets? in ((?:\d+(?:\.\d+)?[dhms])+)", re.I)
 RESET_AT_RE = re.compile(
     r"\b(?:resets?|continue automatically)(?: at| on)? "
@@ -215,7 +205,7 @@ decisions in HANDOFF.md.
   review page or another project must read into it: copy that under the main checkout.
 - Live or long work runs only as Herdr lanes, started with
   python3 {lanes} start <lane> --cwd <lane worktree> (--cmd <script> | --agent <kind>
-  [--role increment|watch] [--model <model>]), which names the agent and tab
+  [--role increment|review|watch] [--model <model>]), which names the agent and tab
   {lane_prefix}<lane> in this workspace, refuses duplicates and records pid, log and exit code;
   never create a Herdr workspace. Never wait for a lane to finish: carry
   it in HANDOFF.md and end the round. Never relaunch, duplicate or take over a carried lane; each
@@ -633,9 +623,9 @@ FEED_KINDS = ("result", "issue", "decision", "open", "ruling", "round", "watchdo
 HEALTH_WINDOW_S = 15 * 60  # this many seconds hold 3 tick errors: a storm, not a hiccup
 HEALTH_EVERY_S = 60 * 60  # at most one health entry of each kind an hour
 LANES_HELD_S = 24 * 60 * 60  # a lane worktree held this long is reported, once a day
-# Holds that resolve on their own (an open PR, a live or carried lane, a busy shell); others wait on
-# someone (raw data to move, uncommitted or unpushed work, no PR) and are what piles up.
-WAITING_HOLDS = ("open-pr", "lane ", "carried", "busy", "active")
+# Holds that clear on their own (an open PR, a live or carried lane, a busy shell); the others wait
+# on someone (raw data to move, uncommitted or unpushed work, no PR) and are what piles up.
+SELF_CLEARING_HOLDS = ("open-pr", "lane ", "carried", "busy", "active")
 HOLD_RE = re.compile(r"hold (/\S+) \((?:[^)]*)\): (.+)")
 NOTE_KINDS = ("result", "issue", "decision", "open", "ruling", "stage")
 WAKE_AFTER_DEFAULT = "90m"
@@ -984,7 +974,7 @@ class Supervisor:
     def note_held(self, report: Sequence[str], now: float) -> None:
         held = {}
         for line in report:
-            if (m := HOLD_RE.fullmatch(line)) and not m[2].startswith(WAITING_HOLDS):
+            if (m := HOLD_RE.fullmatch(line)) and not m[2].startswith(SELF_CLEARING_HOLDS):
                 held[m[1]] = m[2].split()[0].rstrip(":")
         self.held_since = {p: self.held_since.get(p, now) for p in held}
         old = [p for p, since in self.held_since.items() if now - since >= LANES_HELD_S]

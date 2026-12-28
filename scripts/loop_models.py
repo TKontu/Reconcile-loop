@@ -204,6 +204,11 @@ def review_settings(extra: Sequence[str] = ()) -> str:
     return json.dumps({"permissions": {"allow": allow, "deny": deny}}, separators=(",", ":"))
 
 
+def review_args(extra: Sequence[str] = ()) -> list[str]:
+    """The permission flags of every agy review, whichever way it starts (run or a lane)."""
+    return ["--mode", "accept-edits", "--settings", review_settings(extra)]
+
+
 def review_allow(root: Path = ROOT) -> list[str]:
     """[supervisor] review_allow: more command prefixes a project's reviews need (e.g. a gate)."""
     try:
@@ -285,7 +290,7 @@ def command(
         raise ModelError(f"{flags[0]}: an agy review runs with its own allow list; drop the flag")
     pinned = launch_args(table, harness, resolve(table, harness, role, wanted), role)
     if review:
-        pinned += ["--mode", "accept-edits", "--settings", review_settings(allow)]
+        pinned += review_args(allow)
     sub = 1 if harness in ("codex", "opencode") and args and args[0] in ("exec", "run") else 0
     return [harness, *args[:sub], *pinned, *args[sub:]]
 

@@ -93,7 +93,8 @@ python3 $L cleanup           # dry run; --go acts
   when its quota is out.
 - `lanes.py worktree <lane> --branch <branch> [--from <ref>]` creates a lane worktree and prints its
   path. When the checkout sits on a network file system (NFS, CIFS, 9p, sshfs, Ceph, Gluster) the
-  worktree goes to `~/lanes/<slug>/<lane>` on local disk; otherwise beside the checkout as
+  worktree goes to `~/lanes/<slug>/<lane>` on local disk (unless the home directory is itself on a
+  network share); otherwise beside the checkout as
   `<repo>-<lane>`. `[supervisor] lane_root` overrides both (`"sibling"` keeps the old place). On
   the dev server, with `/work` on an NFS share of hard disks, a fresh particlesimulation checkout
   took 82 s locally against 1391 s on `/work`, a cold `cargo test --no-run` 64 to 97 s against 405
@@ -170,7 +171,7 @@ optional `[supervisor] permission_mode` (default `auto`). Unattended sessions ca
 approval dialogs. Planners and `lanes.py start --agent` lanes start with the same flags from one
 table (`UNATTENDED` in `scripts/loop_models.py`): Claude `--permission-mode <mode>`, Codex
 `--approve-for-me`, agy `--mode auto --dangerously-skip-permissions`, opencode `--auto`. An agy
-review lane (`loop_models.py run agy --role review`) is the exception: it starts in `accept-edits`
+review lane (`loop_models.py run agy --role review`, or `lanes.py start --agent agy --role review`) is the exception: it starts in `accept-edits`
 mode with a command allow list (read, build, test, `gq`; `REVIEW_ALLOW` plus
 `[supervisor] review_allow`) and denials for writes to GitHub and branch moves, never with
 `--dangerously-skip-permissions`, which a Claude planner's auto mode refuses to launch. agy

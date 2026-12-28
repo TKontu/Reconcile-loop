@@ -197,10 +197,22 @@ def _models() -> Any:
     return mod
 
 
-SLUG_MAX = 32 - len("round-planner-")  # round_supervisor.short_slug: Herdr's 32-character names
+HERDR_NAME_MAX = 32  # Herdr refuses a longer agent name with invalid_agent_name
+SLUG_MAX = HERDR_NAME_MAX - len("round-planner-")  # the longest name built on the slug
 NETWORK_FS = frozenset(
     {"nfs", "nfs4", "cifs", "smb3", "9p", "fuse.sshfs", "ceph", "glusterfs", "fuse.glusterfs"}
 )
+
+
+def short_slug(raw: str) -> str:
+    """A lowercase slug that fits every Herdr name built on it; a long one keeps a 4-hex hash tail.
+
+    round_supervisor uses this one too, so the planner's and the lanes' names always agree.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "repo"
+    if len(slug) <= SLUG_MAX:
+        return slug
+    return f"{slug[: SLUG_MAX - 5].rstrip('-')}-{hashlib.sha1(slug.encode()).hexdigest()[:4]}"
 
 
 def _supervisor_config(root: Path) -> dict[str, Any]:
@@ -212,12 +224,8 @@ def _supervisor_config(root: Path) -> dict[str, Any]:
 
 
 def repo_slug(root: Path = ROOT) -> str:
-    """The slug of ``[supervisor] name`` or the dir, cut like round_supervisor.short_slug."""
-    raw = _supervisor_config(root).get("name")
-    slug = re.sub(r"[^a-z0-9]+", "-", str(raw or root.name).lower()).strip("-") or "repo"
-    if len(slug) > SLUG_MAX:
-        slug = f"{slug[: SLUG_MAX - 5].rstrip('-')}-{hashlib.sha1(slug.encode()).hexdigest()[:4]}"
-    return slug
+    """The slug of ``[supervisor] name`` or the dir, shortened by :func:`short_slug`."""
+    return short_slug(str(_supervisor_config(root).get("name") or root.name))
 
 
 def lane_prefix(root: Path = ROOT) -> str:
@@ -245,17 +253,20 @@ def fs_type(path: Path, mountinfo: str = "/proc/self/mountinfo") -> str:
 def lane_root(root: Path = ROOT, mountinfo: str = "/proc/self/mountinfo") -> Path | None:
     """Where lane worktrees go; None means beside the checkout (``<repo>-<lane>``).
 
-    ``[supervisor] lane_root`` wins (``~`` expands; "sibling" keeps the old place). Otherwise a
-    checkout on a network file system gets ``~/lanes/<slug>`` on local disk: a checkout, build
-    and ``git status`` there ran 4 to 17 times faster than on an NFS share of hard disks.
+    ``[supervisor] lane_root`` wins (``~`` expands, a relative path is taken from the checkout;
+    "sibling" keeps the old place). Otherwise a checkout on a network file system gets
+    ``~/lanes/<slug>``, when the home directory is on local disk: a checkout, build and
+    ``git status`` there ran 4 to 17 times faster than on an NFS share of hard disks.
     """
     configured = _supervisor_config(root).get("lane_root")
     if configured == "sibling":
         return None
     if configured:
-        return Path(str(configured)).expanduser()
-    if fs_type(root.resolve(), mountinfo) in NETWORK_FS:
-        return Path.home() / "lanes" / repo_slug(root)
+        return root / Path(str(configured)).expanduser()  # an absolute path replaces root
+    home = Path.home()
+    on_share = fs_type(root.resolve(), mountinfo) in NETWORK_FS
+    if on_share and fs_type(home.resolve(), mountinfo) not in NETWORK_FS:
+        return home / "lanes" / repo_slug(root)
     return None
 
 
@@ -395,7 +406,11 @@ def start(
         if agent is not None:
             model = models.resolve(table, agent, role, model)
             mode = models.permission_mode(root)
-            agent_args = [*models.unattended_args(agent, mode), *models.launch_args(table, agent, model)]
+            if agent == "agy" and role == "review":  # never skip permissions: the allow list instead
+                perms = models.review_args(models.review_allow(root))
+            else:
+                perms = models.unattended_args(agent, mode)
+            agent_args = [*perms, *models.launch_args(table, agent, model)]
     except models.ModelError as exc:
         raise LaneError(str(exc)) from exc
     if herdr:
