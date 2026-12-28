@@ -193,7 +193,19 @@ def _models() -> Any:
     return mod
 
 
-SLUG_MAX = 32 - len("round-planner-")  # round_supervisor.short_slug: Herdr's 32-character names
+HERDR_NAME_MAX = 32  # Herdr refuses a longer agent name with invalid_agent_name
+SLUG_MAX = HERDR_NAME_MAX - len("round-planner-")  # the longest name built on the slug
+
+
+def short_slug(raw: str) -> str:
+    """A lowercase slug that fits every Herdr name built on it; a long one keeps a 4-hex hash tail.
+
+    round_supervisor uses this one too, so the planner's and the lanes' names always agree.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-") or "repo"
+    if len(slug) <= SLUG_MAX:
+        return slug
+    return f"{slug[: SLUG_MAX - 5].rstrip('-')}-{hashlib.sha1(slug.encode()).hexdigest()[:4]}"
 
 
 def lane_prefix(root: Path = ROOT) -> str:
@@ -203,10 +215,7 @@ def lane_prefix(root: Path = ROOT) -> str:
         raw = raw.get("name")
     except (OSError, tomllib.TOMLDecodeError):
         raw = None
-    slug = re.sub(r"[^a-z0-9]+", "-", str(raw or root.name).lower()).strip("-") or "repo"
-    if len(slug) > SLUG_MAX:  # the same shortening as round_supervisor.short_slug
-        slug = f"{slug[: SLUG_MAX - 5].rstrip('-')}-{hashlib.sha1(slug.encode()).hexdigest()[:4]}"
-    return f"live-{slug}-"
+    return f"live-{short_slug(str(raw or root.name))}-"
 
 
 def lanes_dir(root: Path) -> Path:
@@ -317,7 +326,11 @@ def start(
         if agent is not None:
             model = models.resolve(table, agent, role, model)
             mode = models.permission_mode(root)
-            agent_args = [*models.unattended_args(agent, mode), *models.launch_args(table, agent, model)]
+            if agent == "agy" and role == "review":  # never skip permissions: the allow list instead
+                perms = models.review_args(models.review_allow(root))
+            else:
+                perms = models.unattended_args(agent, mode)
+            agent_args = [*perms, *models.launch_args(table, agent, model)]
     except models.ModelError as exc:
         raise LaneError(str(exc)) from exc
     if herdr:

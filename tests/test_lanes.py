@@ -195,6 +195,25 @@ class StartTests(LaneTestCase):
         started = next(c for c in self.world.calls if c[1:3] == ["agent", "start"])
         self.assertEqual(started[started.index("--") + 1 :][:2], ["--permission-mode", "dontAsk"])
 
+    def test_an_agy_review_lane_gets_the_allow_list_not_skipped_permissions(self):
+        (self.root / ".agent").mkdir()
+        (self.root / ".agent/config.toml").write_text(
+            '[supervisor]\nreview_allow = ["scripts/gate.sh"]\n'
+            '[supervisor.models.agy]\nincrement = "gemini-4-pro"\nreview = "gemini-4-pro"\n'
+        )
+        self.start(cmd=None, agent="agy", role="review")
+        started = next(c for c in self.world.calls if c[1:3] == ["agent", "start"])
+        args = started[started.index("--") + 1 :]
+        self.assertNotIn("--dangerously-skip-permissions", args)
+        self.assertEqual(args[:2], ["--mode", "accept-edits"])
+        settings = json.loads(args[args.index("--settings") + 1])
+        self.assertIn("command(scripts/gate.sh)", settings["permissions"]["allow"])
+        self.assertIn("command(gh pr merge)", settings["permissions"]["deny"])
+        self.world.calls.clear()
+        self.start(cmd=None, agent="agy", role="increment", lane="a2")
+        started = next(c for c in self.world.calls if c[1:3] == ["agent", "start"])
+        self.assertIn("--dangerously-skip-permissions", started)
+
     def test_an_agent_lane_without_a_listed_model_is_refused_before_any_tab(self):
         with self.assertRaisesRegex(lanes.LaneError, "name the model"):
             self.start(cmd=None, agent="claude")

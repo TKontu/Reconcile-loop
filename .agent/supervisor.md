@@ -161,7 +161,7 @@ optional `[supervisor] permission_mode` (default `auto`). Unattended sessions ca
 approval dialogs. Planners and `lanes.py start --agent` lanes start with the same flags from one
 table (`UNATTENDED` in `scripts/loop_models.py`): Claude `--permission-mode <mode>`, Codex
 `--approve-for-me`, agy `--mode auto --dangerously-skip-permissions`, opencode `--auto`. An agy
-review lane (`loop_models.py run agy --role review`) is the exception: it starts in `accept-edits`
+review lane (`loop_models.py run agy --role review`, or `lanes.py start --agent agy --role review`) is the exception: it starts in `accept-edits`
 mode with a command allow list (read, build, test, `gq`; `REVIEW_ALLOW` plus
 `[supervisor] review_allow`) and denials for writes to GitHub and branch moves, never with
 `--dangerously-skip-permissions`, which a Claude planner's auto mode refuses to launch. agy
