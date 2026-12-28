@@ -8,6 +8,7 @@ launch. The table is ``[supervisor.models.<harness>]`` in .agent/config.toml:
     [supervisor.models.claude]
     planner = "claude-opus-5-5"
     increment = ["claude-opus-5-5", "claude-sonnet-5-5"]   # the first is the default
+    review = "claude-opus-5-5"     # optional; increment stands in. Reviews prefer another harness
     watch = ["claude-haiku-5-5", "claude-sonnet-5-5"]
     consult = "claude-fable-5-2"                           # deliberate questions only
 
@@ -18,7 +19,7 @@ starting the ``fable-consult`` agent, never as a model parameter. The other CLIs
 here: for them the named model is the rule. ``audit`` reads what really ran (Claude and Codex
 transcripts; agy and opencode keep none this script reads).
 
-    show | run HARNESS [--role ROLE] [--model M] -- ARGS... | audit [--hours N]
+    show | run HARNESS [--role ROLE] [--model M] -- ARGS... | reviewer BUILDER | audit [--hours N]
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ from typing import Any
 
 ROOT = Path(os.environ.get("ROUND_SUPERVISOR_ROOT", Path(__file__).resolve().parents[1]))
 HARNESSES = ("claude", "codex", "agy", "opencode")
-ROLES = ("planner", "increment", "watch")  # what the loop itself may launch
+ROLES = ("planner", "increment", "review", "watch")  # what the loop itself may launch
 CONSULT = "consult"
 CONSULT_AGENT = "fable-consult"
 PLANNER_SUBAGENT = "planner subagent"  # the audit's label for them; "planner" is the main transcript
@@ -110,7 +111,8 @@ def _match(harness: str, wanted: str, allowed: Iterable[str]) -> str:
 
 def resolve(table: Table, harness: str, role: str, wanted: str = "") -> str:
     """The model to launch with; raises instead of falling back to the CLI's own default."""
-    allowed = table.get(harness, {}).get(role, [])
+    roles = table.get(harness, {})
+    allowed = roles.get(role) or (roles.get("increment", []) if role == "review" else [])
     if not table:
         if wanted:
             return wanted
@@ -128,6 +130,21 @@ def resolve(table: Table, harness: str, role: str, wanted: str = "") -> str:
             f"{wanted} is not a {role} model for {harness}; allowed: {', '.join(allowed)}"
         )
     return found
+
+
+def reviewer(table: Table, builder: str) -> tuple[str, str]:
+    """(harness, model) to review work built on ``builder``: another harness when the table lists
+    one, so a second model family checks the first, one with a ``review`` model before one with only
+    ``increment``; else the builder's own. The model is "" when the table names none."""
+
+    def model(harness: str) -> str:
+        roles = table.get(harness, {})
+        return (roles.get("review") or roles.get("increment") or [""])[0]
+
+    others = [h for h in table if h != builder and model(h)]
+    others.sort(key=lambda h: "review" not in table[h])
+    harness = others[0] if others else builder
+    return harness, model(harness)
 
 
 def launch_args(table: Table, harness: str, model: str, role: str = "increment") -> list[str]:
@@ -240,7 +257,8 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
         "- Models by role ([supervisor.models] in .agent/config.toml). Name one in every lane",
         "  launch and in every Agent call whose agent type does not pin its own; the first is the",
         "  default.",
-        "  increment: implementation, fixes and reviews. watch: CI polling, lookups, small chores.",
+        "  increment: implementation and fixes; review: reviews (increment if unset). watch: CI",
+        "  polling, lookups, small chores.",
         f"  Start headless lanes with {python} scripts/loop_models.py run <harness> --role <role>",
         "  -- <flags>. No other model in a lane, subagent or script.",
     ]
@@ -252,8 +270,14 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
             "  the project downstream. Record which case and why in one line. If its limit is",
             "  out, use the default model instead of waiting.",
         ]
+    if any(reviewer(table, h)[0] != h for h in table):
+        lines += [
+            "  Cross-model review: review each lane's work on another harness than the one that",
+            f"  built it ({python} scripts/loop_models.py reviewer <builder harness> names it).",
+        ]
     for harness, roles in table.items():
-        named = [f"{r}: {', '.join(roles[r])}" for r in ("increment", "watch") if roles.get(r)]
+        wanted = ("increment", "review", "watch")
+        named = [f"{r}: {', '.join(roles[r])}" for r in wanted if roles.get(r)]
         if named:
             lines.append(f"  {harness} - {'; '.join(named)}")
     return lines
@@ -467,6 +491,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument("harness", choices=HARNESSES)
     run_p.add_argument("--role", choices=ROLES, default="increment")
     run_p.add_argument("--model", default="")
+    review_p = sub.add_parser("reviewer", help="the harness and model to review BUILDER's work")
+    review_p.add_argument("builder", choices=HARNESSES)
     audit_p = sub.add_parser("audit", help="models lane worktrees really ran on, outside the table")
     audit_p.add_argument("--hours", type=float, default=24.0)
     own = list(sys.argv[1:] if argv is None else argv)
@@ -482,6 +508,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for role, names in roles.items():
                     print(f"{harness} {role}: {', '.join(names)}")
             return 0 if table else print("no [supervisor.models] table") or 1
+        if args.action == "reviewer":
+            harness, model = reviewer(table, args.builder)
+            if not model:
+                raise ModelError("no review or increment model in [supervisor.models]")
+            print(harness, model)
+            return 0
         if args.action == "run":
             line = command(table, args.harness, args.role, args.model, passed)
             os.execvp(line[0], line)

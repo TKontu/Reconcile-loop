@@ -1378,12 +1378,30 @@ def _age(seconds: float) -> str:
 
 
 def _supervisor_alive() -> bool:
+    return _held(STATE / "lock")
+
+
+def _held(lock: Path) -> bool:
     try:
-        with (STATE / "lock").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return True
     return False
+
+
+def halt_all(root: Path, after_round: bool = False) -> int:
+    """The fleet switch: `stop` (or `stop-after-round`) in every live supervisor under root/*.
+    Each halts itself as on its own `stop` and leaves HALT, so none restarts before `clear-halt`."""
+    flag = "STOP_AFTER_ROUND" if after_round else "STOP"
+    states = sorted(lock.parent for lock in root.glob("*/.agent-runs/supervisor/lock"))
+    live = [state for state in states if _held(state / "lock")]
+    for state in live:
+        (state / flag).touch()
+        print(f"{state.parents[1]}: {flag}")
+    when = " after their round" if after_round else ""
+    print(f"{len(live)} of {len(states)} supervisors under {root} told to stop{when}")
+    return 0
 
 
 def open_items(events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1742,6 +1760,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     for name in ("status", "stop-after-round", "stop", "clear-halt", "watch"):
         sub.add_parser(name)
     sub.add_parser("stop-in").add_argument("duration")
+    fleet_p = sub.add_parser("halt-all", help="stop every live supervisor under --root")
+    fleet_p.add_argument("--root", type=Path, default=ROOT.parent, help="parent of the repos")
+    fleet_p.add_argument("--after-round", action="store_true", help="let current rounds finish")
     up_p = sub.add_parser("up")
     up_p.add_argument("--for", dest="limit", help="finish the current round, then stop: 8h, 90m")
     up_p.add_argument("--prompt-file")
@@ -1771,6 +1792,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return note(args.kind, args.text, args.ref, args.close, args.default)
     if args.cmd == "watch":
         return watch()
+    if args.cmd == "halt-all":
+        return halt_all(args.root, args.after_round)
     if args.cmd == "stop-in":
         set_deadline(args.duration)
         return 0

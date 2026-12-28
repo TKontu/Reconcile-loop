@@ -753,7 +753,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     how = start_p.add_mutually_exclusive_group(required=True)
     how.add_argument("--cmd", type=Path, help="launcher script, run under the pid/log/rc wrapper")
     how.add_argument("--agent", help="Herdr agent kind, e.g. claude or codex")
-    start_p.add_argument("--role", choices=("increment", "watch"), default="increment")
+    start_p.add_argument("--role", choices=("increment", "review", "watch"), default="increment")
     start_p.add_argument("--model", default="", help="--agent: another model the role lists")
     start_p.add_argument("--branch", default="", help="the lane's branch, for the record")
     start_p.add_argument(

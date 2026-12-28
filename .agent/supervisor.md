@@ -289,4 +289,7 @@ planner tab and leaves a dummy `live-<repo>-*` lane alone; the next round's take
 and `lanes.py status` reports it; `lanes.py cleanup` holds it while carried and releases it once
 finished; a
 killed and restarted supervisor adopts the round; then two real rounds and `stop-after-round`.
-A stop leaves `HALT`; run `clear-halt` before the next `up`.
+A stop leaves `HALT`; run `clear-halt` before the next `up`. To pause every project at once,
+`python3 scripts/round_supervisor.py halt-all` does `stop` in each live supervisor under `--root`
+(default: the directory holding this checkout); `--after-round` lets current rounds finish. Each
+then needs its own `clear-halt`.

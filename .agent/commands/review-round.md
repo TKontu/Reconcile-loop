@@ -13,6 +13,9 @@ Compare behavior with the target and acceptance. Check concrete failure cases, s
 production connections (each new public symbol has its named caller or an explicit "unwired by
 design" item), and resource/scale limits when relevant. Keep review proportional to risk;
 multiple agent panels are optional ([pr-verdict](pr-verdict.md) describes one). Record findings with locations and evidence.
+Prefer a reviewer from another model family than the executor: when `[supervisor.models]` lists two
+or more harnesses, `python3 scripts/loop_models.py reviewer <executor harness>` names another
+harness and its model; with one harness, or no table, review on the same one.
 
 Return ready, needs-fix or blocked, with a head-bound review reference. For repairs, send a bounded
 request without silently changing the assignment. A new result invalidates the old review. Skipped
