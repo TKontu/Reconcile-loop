@@ -1109,6 +1109,7 @@ class Supervisor:
         _dump(STATE / "HALT", {"reason": reason, "round": self.t.round, "at": time.time()})
         log(f"HALT: {reason}")
         news("halt", reason)
+        tell_manager(f"halted: {reason}", self.herdr.run)
         self.herdr.notify(f"Round loop {NAMES['slug']} halted", reason[:200])
 
     def wait_until(self, route: Action) -> bool:
@@ -1283,13 +1284,17 @@ class Supervisor:
                 if waiting is not None and not self.wait_until(waiting):
                     return
                 self.begin_round(self.t.round + 1)
-            while True:
-                try:
-                    if not self.step():
-                        return
-                except Exception as exc:  # a probe hiccup must not orphan the round
-                    self.tick_failed(exc, time.time())
-                time.sleep(self.cfg.poll_s)
+            try:
+                while True:
+                    try:
+                        if not self.step():
+                            return
+                    except Exception as exc:  # a probe hiccup must not orphan the round
+                        self.tick_failed(exc, time.time())
+                    time.sleep(self.cfg.poll_s)
+            finally:
+                if not (STATE / "HALT").exists():  # a halt has already told the manager
+                    tell_manager("the supervisor run exited without a halt", self.herdr.run)
 
 
 def stop_requested(now: float | None = None) -> bool:
@@ -1397,6 +1402,8 @@ def note(kind: str | None, text: str, ref: str, close: str, default: str = "") -
             return 2
         extra["default"] = default
     news(kind, text, ref, **extra)
+    if kind == "open":
+        tell_manager(f"open item [{ref}] for the operator: {text} (default: {default})")
     if kind != "ruling":
         print_new_rulings()
     return 0
@@ -1802,6 +1809,7 @@ def complete(
         + (f": {outcome}, {reason}" if reason else "")
         + f"; main path {path['item']}: {state} (owner {path['owner']})",
     )
+    tell_manager(f"round {cur['round']} complete ({outcome}){': ' + reason if reason else ''}", run)
     print(f"round {cur['round']} recorded complete ({outcome}); end your turn")
     return 0
 
@@ -1904,6 +1912,24 @@ def manager_take(herdr: Herdr | None = None, old_pane: str = "", now: float | No
     print(f"manager handoff: {handoff} ({age})")
     print("supervisor run:", "alive" if _held(STATE / "lock") else "not running")
     return status()
+
+
+def tell_manager(event: str, run: Run = _run) -> None:
+    """Prompt the loop manager's pane about a loop event, so the manager needs no timed check.
+
+    Sent on a round completion, a halt, an ``open`` item and a ``run`` that exits without a halt.
+    Herdr queues the prompt while the manager is busy; a failure is only logged.
+    """
+    pane = manager_owner().get("pane")
+    if not pane or pane == _my_pane():
+        return
+    text = (
+        f"Loop {NAMES['slug']}: {event}"[:400]
+        + ". Handle it per the Standing watch in .agent/commands/loop-manager.md; set no timer."
+    )
+    rc, out = run(["herdr", "agent", "prompt", pane, text], 30)
+    if rc:
+        log(f"loop manager {pane} not told ({out.strip()[:160]}): {event[:160]}")
 
 
 def manager_check() -> int:

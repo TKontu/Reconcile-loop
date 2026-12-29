@@ -932,6 +932,40 @@ class ManagerTests(unittest.TestCase):
         shell_only = self.herdr(("w1:p9", "agy"))  # the old pane now holds a plain shell
         self.assertEqual(self.as_pane("w1:p1", rs.replaced_here, shell_only)[0], "")
 
+    def test_loop_events_prompt_the_manager_pane_and_never_the_sender(self):
+        self.take("w1:p1", self.herdr(("w1:p1", "agy")))
+        sent = []
+
+        def record(cmd, _t):
+            sent.append(list(cmd))
+            return 0, "{}"
+
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p4"}):
+            rs.tell_manager("round 7 complete (continue)", record)
+        self.assertEqual(sent[0][:4], ["herdr", "agent", "prompt", "w1:p1"])
+        self.assertIn("round 7 complete", sent[0][4])
+        self.assertIn("set no timer", sent[0][4])
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}):
+            rs.tell_manager("halted: x", record)  # the manager's own command
+        self.assertEqual(len(sent), 1)
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p4"}):
+            rs.tell_manager("halted: y", lambda _cmd, _t: (1, "agent_blocked"))
+        self.assertIn("not told (agent_blocked): halted: y", (self.tmp / "supervisor.log").read_text())
+
+    def test_no_manager_means_no_prompt(self):
+        sent = []
+
+        def record(cmd, _t):
+            sent.append(cmd)
+            return 0, ""
+
+        rs.tell_manager("halted: x", record)
+        self.assertEqual(sent, [])
+        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}), contextlib.redirect_stdout(io.StringIO()):
+            rs.manager_release()
+        rs.tell_manager("halted: x", record)
+        self.assertEqual(sent, [])
+
     def test_a_dead_old_manager_is_not_prompted_and_can_be_named(self):
         self.take("w1:p9", self.herdr(("w1:p9", "agy")), old_pane="w1:p3")
         self.assertEqual(self.sent, [])
