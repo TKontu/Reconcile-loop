@@ -112,7 +112,21 @@ def is_manager(agent: dict[str, Any], config: dict[str, Any], names: dict[str, s
     loop-manager command, a planner included, would then stop blocking a second supervisor.
     """
     wanted = {names["manager"], *config.get("supervisor", {}).get("manager_names", [])}
-    return agent.get("name") in wanted
+    owner = manager_owner().get("pane")
+    return agent.get("name") in wanted or bool(owner and agent.get("pane_id") == owner)
+
+
+def manager_dir() -> Path:
+    return ROOT / ".agent-runs" / "loop-manager"
+
+
+def manager_owner() -> dict[str, Any]:
+    """owner.json: the pane that manages this loop, and the panes it replaced."""
+    try:
+        data = json.loads((manager_dir() / "owner.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 CONFIG = project_config()
@@ -1104,18 +1118,40 @@ class Supervisor:
         log(f"wait {mins} min for {route.cause}: {route.reason}")
         news("watchdog", f"Waiting {mins} min for {route.cause}, then diagnosing again"[:NOTE_MAX])
         wake = route.wake
+        _dump(STATE / "wait.json", {"round": self.t.round, "until": until, "cause": route.cause,
+                                    "reason": route.reason, "wake": wake})  # fmt: skip
         while time.time() < until:
             if (STATE / "STOP").exists():
                 self.halt("operator stop")
-                return False
+                return False  # wait.json stays: a restart resumes the wait
             if stop_requested():
                 self.halt("operator stop after round")
                 return False
             if wake and (why := wake_reason(wake, time.time(), timed=False)):
                 log(f"wait ended early: {why}")
+                (STATE / "wait.json").unlink(missing_ok=True)
                 return True
             time.sleep(min(self.cfg.poll_s, max(0.0, until - time.time())))
+        (STATE / "wait.json").unlink(missing_ok=True)
         return True
+
+    def resume_timed_wait(self, now: float) -> Action | None:
+        """A restart during a timed wait between rounds waits out the rest of it."""
+        saved = _load(STATE / "wait.json")
+        if not saved or float(saved.get("until") or 0) <= now:
+            (STATE / "wait.json").unlink(missing_ok=True)
+            return None
+        log(f"resumed the wait after round {saved.get('round')} for {saved.get('cause')}")
+        return Action("wait", str(saved.get("reason", "")), cause=str(saved.get("cause", "")),
+                      until=float(saved["until"]), wake=saved.get("wake"))  # fmt: skip
+
+    def last_round(self) -> int:
+        """The round number to continue from when nothing is adopted (0 on a first start)."""
+        cur = _load(STATE / "current.json") or {}
+        try:
+            return int(cur.get("round") or 0)
+        except (TypeError, ValueError):
+            return 0
 
     def step_wait(self, now: float) -> bool:
         """Between a ``--wake-on`` round and the next: start it on the path, a ruling, a close or
@@ -1242,6 +1278,10 @@ class Supervisor:
             except OSError:
                 sys.exit("refusing: another supervisor holds the lock")
             if not self.adopt() and not self.resume_wait(time.time()):
+                self.t = Tracker(round=self.last_round())  # numbering continues after a restart
+                waiting = self.resume_timed_wait(time.time())
+                if waiting is not None and not self.wait_until(waiting):
+                    return
                 self.begin_round(self.t.round + 1)
             while True:
                 try:
@@ -1807,6 +1847,109 @@ def dry_run(cfg: Config, planner: str = "", model: str = "") -> int:
     return 0
 
 
+# -- loop manager: one session at a time manages the loop; a new one takes over from the old one
+
+
+def _my_pane() -> str:
+    return os.environ.get("HERDR_PANE_ID", "")
+
+
+def manager_take(herdr: Herdr | None = None, old_pane: str = "", now: float | None = None) -> int:
+    """Make this pane the loop manager. The previous manager (owner.json, or ``old_pane``) is
+    told to write its manager handoff and stop; it no longer has to answer for the takeover to
+    hold, because commands from a replaced manager's pane are refused (:func:`replaced_here`)."""
+    me, now = _my_pane(), now or time.time()
+    if not me:
+        print("run this inside the manager's Herdr pane (HERDR_PANE_ID is unset)", file=sys.stderr)
+        return 2
+    herdr = herdr or Herdr()
+    try:
+        by_pane = {str(a.get("pane_id")): a for a in herdr.agents()}
+    except (RuntimeError, OSError, ValueError, KeyError):
+        by_pane = {}
+    folder = manager_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "owner.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # two takeovers at once: the second replaces the first
+        cur = manager_owner()
+        prev = old_pane or str(cur.get("pane") or "")
+        replaced = [r for r in cur.get("replaced", []) if r.get("pane") not in (me, prev)]
+        if prev and prev != me:
+            kind = cur.get("harness") if prev == cur.get("pane") else by_pane.get(prev, {}).get("agent")
+            replaced.append({"pane": prev, "harness": kind or "", "at": now})
+        mine = by_pane.get(me, {})
+        session = mine.get("agent_session")
+        record = {
+            "pane": me, "harness": mine.get("agent") or "", "since": now, "taken_from": prev,
+            "session": session.get("value", "") if isinstance(session, dict) else "",
+            "replaced": replaced[-10:],
+        }  # fmt: skip
+        _dump(folder / "owner.json", record)
+    if prev and prev != me:
+        told = "is no longer running"
+        if prev in by_pane:
+            text = (
+                f"Loop manager handover: pane {me} ({record['harness'] or 'agent'}) now manages this "
+                "loop. Run the manager-handoff procedure (.agent/commands/manager-handoff.md), stop "
+                "your recurring check and take no further action on the loop."
+            )
+            rc, out = herdr.run(["herdr", "agent", "prompt", prev, text], 60)
+            told = "was told" if rc == 0 else f"could not be told ({out.strip()[:80]})"
+        message = f"Loop manager: {record['harness'] or 'pane'} {me} took over from pane {prev}, which {told}"
+        log(message)
+        news("watchdog", message[:NOTE_MAX])
+    handoff = folder / "HANDOFF.md"
+    age = f"written {int((now - handoff.stat().st_mtime) // 60)} min ago" if handoff.is_file() else "none yet"
+    print(f"you manage this loop (pane {me})" + (f", taken over from {prev}" if prev and prev != me else ""))
+    print(f"manager handoff: {handoff} ({age})")
+    print("supervisor run:", "alive" if _held(STATE / "lock") else "not running")
+    return status()
+
+
+def manager_check() -> int:
+    """Start of every recurring check: 0 while this pane manages the loop, else 3 (stop checking)."""
+    me, owner = _my_pane(), manager_owner()
+    if me and owner.get("pane") == me:
+        print(f"you manage this loop (pane {me})")
+        return 0
+    gone = next((r for r in owner.get("replaced", []) if r.get("pane") == me), None)
+    if gone:
+        print(f"replaced by pane {owner.get('pane') or '(none)'}: stop your recurring check and end")
+    elif owner.get("pane"):
+        print(f"pane {owner['pane']} manages this loop; `manager take` to take over")
+    else:
+        print("no loop manager recorded; `manager take` to become it")
+    return 3
+
+
+def manager_release(now: float | None = None) -> int:
+    """After a manager handoff: this pane stops managing the loop."""
+    me, owner = _my_pane(), manager_owner()
+    if not me or owner.get("pane") != me:
+        print("this pane does not manage the loop; nothing to release")
+        return 0
+    replaced = [*owner.get("replaced", []), {"pane": me, "harness": owner.get("harness", ""),
+                                             "at": now or time.time()}]  # fmt: skip
+    _dump(manager_dir() / "owner.json", {"pane": "", "replaced": replaced[-10:]})
+    print("released: this pane no longer manages the loop")
+    return 0
+
+
+def replaced_here(herdr: Herdr | None = None) -> str:
+    """Why this pane may not steer the loop: a replaced manager's agent still runs in it, or ""."""
+    me, owner = _my_pane(), manager_owner()
+    if not me or owner.get("pane") == me:
+        return ""
+    if not any(r.get("pane") == me for r in owner.get("replaced", [])):
+        return ""
+    try:  # an operator's plain shell in that pane later is not refused
+        if not any(a.get("pane_id") == me for a in (herdr or Herdr()).agents()):
+            return ""
+    except (RuntimeError, OSError, ValueError, KeyError):
+        return ""
+    return f"refusing: pane {me} was replaced as loop manager by {owner.get('pane') or 'another pane'}"
+
+
 def with_overrides(cfg: Config, pairs: Sequence[str]) -> Config:
     """Apply KEY=INT overrides (shortened timers for a trial); unknown keys are an error."""
     changes = {key: int(value) for key, _, value in (pair.partition("=") for pair in pairs)}
@@ -1844,6 +1987,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     note_p.add_argument("--ref", default="")
     note_p.add_argument("--close", default="")
     note_p.add_argument("--default", default="", help="open: what the loop does if unanswered")
+    mgr_p = sub.add_parser("manager", help="loop-manager takeover: take, check, release")
+    mgr_p.add_argument("action", choices=("take", "check", "release"))
+    mgr_p.add_argument("--from", dest="old_pane", default="", help="take: the previous manager's pane")
     done_p = sub.add_parser("complete")
     done_p.add_argument("--outcome", choices=("continue", "wait", "halt"), required=True)
     done_p.add_argument("--reason", default="")
@@ -1853,6 +1999,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     done_p.add_argument("--wake-after", default="", help="--wake-on time limit (default 90m)")
     args = parser.parse_args(argv)
 
+    if args.cmd == "manager":
+        if args.action == "take":
+            return manager_take(old_pane=args.old_pane)
+        return manager_check() if args.action == "check" else manager_release()
+    steering = ("up", "run", "stop", "stop-after-round", "stop-in", "clear-halt", "note", "halt-all")
+    if args.cmd in steering and (why := replaced_here()):
+        print(why, file=sys.stderr)
+        return 3
     if args.cmd == "note":
         return note(args.kind, args.text, args.ref, args.close, args.default)
     if args.cmd == "watch":

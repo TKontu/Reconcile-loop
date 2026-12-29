@@ -302,11 +302,18 @@ reports lane worktrees that cleanup has held for over 24 hours for a reason that
 a slug longer than 18 is cut and given a 4-hex hash tail. A restarted supervisor adopts the open round rather than
 starting another. `run` refuses if another Claude session is working in the checkout
 (`--allow-other` overrides), if `HALT` exists, or if another supervisor holds the lock. The
-operator's loop-manager session does not count: name its Herdr agent `loop-manager-<repo>` (or
-list its name in `[supervisor] manager_names`). A terminal title is not matched, so a planner that
-once ran the loop-manager command still counts.
+operator's loop-manager session does not count: the pane that ran `manager take`, or a Herdr agent
+named `loop-manager-<repo>` (or listed in `[supervisor] manager_names`). A terminal title is not
+matched, so a planner that once ran the loop-manager command still counts.
 
 To watch the loop from a separate session, use the [loop-manager](commands/loop-manager.md) helper.
+One session manages a loop at a time: `round_supervisor.py manager take` makes the calling pane the
+manager (`.agent-runs/loop-manager/owner.json`) and tells the previous one, Claude or agy, to run
+[manager-handoff](commands/manager-handoff.md) and stop. `manager check` starts every recurring
+check and exits non-zero once the session was replaced. Steering commands (`up`, `run`, `stop`,
+`stop-after-round`, `stop-in`, `clear-halt`, `note`, `halt-all`) are refused from a replaced
+manager's pane while an agent still runs there. A supervisor restarted during a timed wait between
+rounds resumes that wait (`wait.json`), and round numbers continue from `current.json`.
 
 ## First run
 
