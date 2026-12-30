@@ -32,12 +32,12 @@ to it. It is read-only towards round work.
    watch, delegations, what the operator owes and the watch-points. A predecessor that was just
    told to hand over may still be writing it; read it again if it changes in the next few minutes.
    Check that its "on the default branch" claims still hold.
-5. If a supervisor `run` is alive, take over watching it without being asked: arm the standing
-   watch the handoff names, or the [standing watch](#standing-watch) below if there is none. Arm
-   exactly one recurring check (for example a cron-style schedule in your agent) at the longest
-   interval that meets the operator's need (15 min or longer when idle) and confirm only one exists.
-   Keep the session short-lived: wake, do one check, update your handoff, and stop. Do not stay in
-   a polling loop between checks.
+5. If a supervisor `run` is alive, take over watching it without being asked, under the
+   conditions the handoff names or the [standing watch](#standing-watch) below. The watch is
+   event-driven: never arm a timer, cron schedule, recurring check, background poll or sleep loop
+   (operator ruling: time-based wakeup is wasteful). The supervisor prompts this pane when a round
+   completes, the loop halts, a round opens an item for the operator, or its `run` exits. Cancel
+   any timed check a predecessor or an older version of this helper set up.
 6. Brief in at most ten lines: loop state and stage, what merged, what is carried, what the operator
    owes, what is not ready and why. Mark each claim observed or recorded. Then stop and wait. Do not
    start a stopped loop unless the operator asks.
@@ -63,26 +63,26 @@ Hand over with [manager-handoff](manager-handoff.md); it is separate from the lo
 
 ## Standing watch
 
-When the operator asks you to keep the loop running, write the watch down in your handoff and run
-one recurring check at the longest interval that meets the operator's need (15 min or longer when
-idle). Each check starts with `python3 scripts/round_supervisor.py manager check`: when it exits
-non-zero, another session manages the loop, so cancel your recurring check and end. Then it reads
-only `round_supervisor.py status`, news lines added since the previous
-check, changed open PRs and the supervisor's `run` process. Skip unchanged things and do not
-re-read full logs or HANDOFF.md every check; the supervisor already wakes on rulings and `--wake-on`
-paths, so the watch exists for what it cannot see. Restart the loop without asking
-when any of these holds:
+When the operator asks you to keep the loop running, write the watch down in your handoff. It is
+event-driven, with no timer: the supervisor prompts this pane on each round completion, halt,
+`open` item and `run` exit, and Herdr queues a prompt while you are busy. Handle each prompt and
+the operator's messages, then stop. Each starts with `python3 scripts/round_supervisor.py manager
+check`: when it exits non-zero, another session manages the loop, so end. Then read only
+`round_supervisor.py status`, news lines added since the previous prompt, changed open PRs and the
+supervisor's `run` process. Skip unchanged things and do not re-read full logs or HANDOFF.md each
+time; stalls inside a round are the supervisor watchdog's job, and it halts (which prompts you) when
+it cannot clear them. Restart the loop without asking when any of these holds:
 
 - a HALT is set, or no supervisor `run` process is alive;
-- no news and no PR movement for about 45 min, or repeated refusals of the same approval. A loop
-  that `supervisor.log` shows "waiting on <path>" is not stuck: leave it while the path's run is
-  alive (its process lives and its log or job queue moves), however long that takes;
+- repeated refusals of the same approval. A loop that `supervisor.log` shows "waiting on <path>" is
+  not stuck: leave it while the path's run is alive (its process lives and its log or job queue
+  moves), however long that takes;
 - the supervisor waits on lanes that have finished: a result file or PR is present, the lane's
   driver has exited or written its done status, or its tab is back at the shell;
 - the round waits on the operator for an item the project's merge or decision policy gives the
   planner. Name the ruling that gives it to the planner when you brief the new planner.
 
-Each check also looks at what the loop cannot see itself:
+Each prompt is also the time to look at what the loop cannot see itself:
 
 - `open` notes addressed to the loop manager (for example a second-repo PR ready to merge).
 - Carried long-running service lanes (a review server, a dashboard): a lane listed as carried but
@@ -103,10 +103,10 @@ what to take over. Never close lane tabs, merge, edit permission settings or tou
 Do not restart for a block only the operator can clear, such as a decision the policy reserves to
 them, a permission only they hold or an external service that is down: a fresh planner reaches the
 same wait. Tell the operator once, with the single step, using a desktop notification if one is
-available, and report "no change" on later checks until something moves. Re-check such a block when
+available, and report "no change" on later prompts until something moves. Re-check such a block when
 its cause may have cleared (for example probe the service), and restart when it has.
 
-Report each check in at most four lines; one line, "no change", when nothing changed.
+Report each prompt in at most four lines; one line, "no change", when nothing changed.
 
 ## Passing a ruling to the loop
 

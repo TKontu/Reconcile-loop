@@ -309,8 +309,10 @@ matched, so a planner that once ran the loop-manager command still counts.
 To watch the loop from a separate session, use the [loop-manager](commands/loop-manager.md) helper.
 One session manages a loop at a time: `round_supervisor.py manager take` makes the calling pane the
 manager (`.agent-runs/loop-manager/owner.json`) and tells the previous one, Claude or agy, to run
-[manager-handoff](commands/manager-handoff.md) and stop. `manager check` starts every recurring
-check and exits non-zero once the session was replaced. Steering commands (`up`, `run`, `stop`,
+[manager-handoff](commands/manager-handoff.md) and stop. The supervisor prompts the recorded
+manager's pane when a round completes, the loop halts, a round opens an `open` item, or `run` exits
+without a halt, so the manager needs no timer or recurring check. `manager check` starts the
+handling of each prompt and exits non-zero once the session was replaced. Steering commands (`up`, `run`, `stop`,
 `stop-after-round`, `stop-in`, `clear-halt`, `note`, `halt-all`) are refused from a replaced
 manager's pane while an agent still runs there. A supervisor restarted during a timed wait between
 rounds resumes that wait (`wait.json`), and round numbers continue from `current.json`.
