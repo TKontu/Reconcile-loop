@@ -325,6 +325,12 @@ planner tab and leaves a dummy `live-<repo>-*` lane alone; the next round's take
 and `lanes.py status` reports it; `lanes.py cleanup` holds it while carried and releases it once
 finished; a
 killed and restarted supervisor adopts the round; then two real rounds and `stop-after-round`.
+Before each round the supervisor checks free space on `/` and the home directory (`statvfs`, no
+disk scan). Below `disk_floor_gb` (50) or over 90% used, or while `devbox-disk-hold.json` exists
+in the directory holding the checkout (an operator's hold on every loop there), it starts no round,
+posts one `issue` and resumes once `disk_resume_gb` (75) is free and under 85% is used. Running
+lanes are left to finish; `stop` still works while it waits. Change the thresholds with `--set`.
+
 A stop leaves `HALT`; run `clear-halt` before the next `up`. To pause every project at once,
 `python3 scripts/round_supervisor.py halt-all` does `stop` in each live supervisor under `--root`
 (default: the directory holding this checkout); `--after-round` lets current rounds finish. Each

@@ -20,6 +20,8 @@ _spec = importlib.util.spec_from_file_location(
 rs = importlib.util.module_from_spec(_spec)
 sys.modules["round_supervisor"] = rs  # dataclasses resolve annotations through sys.modules
 _spec.loader.exec_module(rs)
+rs.DISK_PATHS = ()  # the host's own disks never pause these tests; DiskGateTests set their own
+rs.DISK_HOLD = Path("/nonexistent/devbox-disk-hold.json")
 
 CFG = rs.Config()
 HANDOFF_OK = "x\n## Main path\nShip v2: running | owner: planner | since round 3\n"
@@ -1201,6 +1203,64 @@ class WorkspaceTests(unittest.TestCase):
     def test_round_prompt_forbids_lane_workspaces(self):
         prompt = rs.ROUND_PROMPT.format(round=1, script="s", lane_prefix=rs.LANE_PREFIX, lanes="l")
         self.assertIn("never create a Herdr workspace", prompt)
+
+
+class DiskGateTests(unittest.TestCase):
+    @staticmethod
+    def disk(free_gb, size_gb=1000):
+        gb = 1_000_000_000 // 4096
+        return types.SimpleNamespace(f_frsize=4096, f_blocks=size_gb * gb, f_bfree=free_gb * gb,
+                                     f_bavail=free_gb * gb)  # fmt: skip
+
+    def test_a_nearly_full_disk_or_an_operator_hold_is_named(self):
+        sizes = {"/": self.disk(400), "/home/dev": self.disk(40)}
+        with mock.patch.object(rs.os, "statvfs", lambda p: sizes[p]):
+            self.assertEqual(rs.disk_short(("/",), 50, 0.90), "")
+            self.assertIn("/home/dev 40 GB free", rs.disk_short(("/", "/home/dev"), 50, 0.90))
+            sizes["/home/dev"] = self.disk(60, size_gb=200)  # 70% used
+            self.assertEqual(rs.disk_short(("/home/dev",), 50, 0.90), "")
+            sizes["/home/dev"] = self.disk(80, size_gb=1000)  # enough GB, too full a share
+            self.assertIn("92% used", rs.disk_short(("/home/dev",), 50, 0.90))
+        with tempfile.TemporaryDirectory() as tmp:
+            hold = Path(tmp) / "devbox-disk-hold.json"
+            hold.write_text("{}")
+            with mock.patch.object(rs, "DISK_HOLD", hold):
+                self.assertIn("devbox-disk-hold.json", rs.disk_short((), 50, 0.90))
+
+    def test_no_round_starts_until_the_disk_recovers_and_stop_still_works(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)):
+            sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+            free = iter(["/ 40 GB free", "/ 60 GB free", ""])
+            calls = []
+
+            def short(_paths, floor, used):
+                calls.append((floor, used))
+                return next(free)
+
+            with mock.patch.object(rs, "disk_short", short), mock.patch.object(rs.time, "sleep"):
+                self.assertTrue(sup.wait_for_disk())
+            self.assertEqual(calls, [(50, 0.90), (75, 0.85), (75, 0.85)])  # resumes above 75 GB
+            issues = [e["text"] for e in rs.read_news() if e["kind"] == "issue"]
+            self.assertEqual(len(issues), 1)
+            self.assertIn("/ 40 GB free", issues[0])
+            with mock.patch.object(rs, "disk_short", lambda *_a: ""):
+                self.assertTrue(sup.wait_for_disk())  # enough space: no wait, no news
+            self.assertEqual(len([e for e in rs.read_news() if e["kind"] == "issue"]), 1)
+            (Path(tmp) / "STOP").touch()
+            with mock.patch.object(rs, "disk_short", lambda *_a: "/ 1 GB free"), \
+                    mock.patch.object(rs.time, "sleep"):  # fmt: skip
+                self.assertFalse(sup.wait_for_disk())
+            self.assertTrue((Path(tmp) / "HALT").exists())
+
+    def test_every_round_start_passes_the_gate(self):
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        started = []
+        sup.begin_round = started.append
+        sup.wait_for_disk = lambda: False
+        self.assertFalse(sup.next_round())
+        sup.wait_for_disk = lambda: True
+        self.assertTrue(sup.next_round())
+        self.assertEqual(started, [sup.t.round + 1])
 
 
 class HaltAllTests(unittest.TestCase):
