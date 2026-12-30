@@ -426,6 +426,8 @@ class Config:
     max_same_cause: int = 2  # the same unresolved cause twice in a row is a real halt
     wait_max_s: int = 12 * 3600
     gap_s: int = 60
+    disk_floor_gb: int = 50  # below this (or over 90% used) on / or ~, no new round starts
+    disk_resume_gb: int = 75  # ... until this much is free again (and under 85% used)
 
 
 @dataclass
@@ -634,6 +636,8 @@ def between_rounds(
 Run = Callable[[Sequence[str], float], tuple[int, str]]
 NOTE_MAX = 140
 FEED_KINDS = ("result", "issue", "decision", "open", "ruling", "round", "watchdog", "halt", "health")
+DISK_PATHS = ("/", str(Path.home()))  # where lanes build and write
+DISK_HOLD = ROOT.parent / "devbox-disk-hold.json"  # an operator's hold on every loop beside this one
 HEALTH_WINDOW_S = 15 * 60  # this many seconds hold 3 tick errors: a storm, not a hiccup
 HEALTH_EVERY_S = 60 * 60  # at most one health entry of each kind an hour
 LANES_HELD_S = 24 * 60 * 60  # a lane worktree held this long is reported, once a day
@@ -680,6 +684,20 @@ def _load(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return loaded if isinstance(loaded, dict) else None
+
+
+def disk_short(paths: Sequence[str], floor_gb: float, max_used: float) -> str:
+    """Why a disk is too full to start a round (or DISK_HOLD exists); "" when there is room."""
+    if DISK_HOLD.exists():
+        return f"{DISK_HOLD} exists"
+    for path in paths:
+        with contextlib.suppress(OSError):
+            s = os.statvfs(path)
+            free = s.f_bavail * s.f_frsize / 1e9
+            used = (s.f_blocks - s.f_bfree) / max(1, s.f_blocks - s.f_bfree + s.f_bavail)
+            if free < floor_gb or used > max_used:
+                return f"{path} {free:.0f} GB free, {used:.0%} used"
+    return ""
 
 
 def code_version() -> str:
@@ -844,6 +862,30 @@ class Supervisor:
         if len(self.errors) >= 3:
             minutes = HEALTH_WINDOW_S // 60
             self.health("tick-errors", f"{len(self.errors)} tick errors in {minutes} min: {exc!r}", now)
+
+    def wait_for_disk(self) -> bool:
+        """Before a round: while a disk is nearly full, start nothing (running lanes go on) and
+        resume once it has room again; obey the stop controls meanwhile. False = halted."""
+        why = disk_short(DISK_PATHS, self.cfg.disk_floor_gb, 0.90)
+        if not why:
+            return True
+        text = f"Disk low ({why}): no new round until {self.cfg.disk_resume_gb} GB free"
+        news("issue", text[:NOTE_MAX])
+        log(f"disk low: {why}; waiting")
+        while why:
+            if (STATE / "STOP").exists() or stop_requested():
+                self.halt("operator stop while the disk was low")
+                return False
+            time.sleep(self.cfg.poll_s)
+            why = disk_short(DISK_PATHS, self.cfg.disk_resume_gb, 0.85)
+        log("disk has room again")
+        return True
+
+    def next_round(self) -> bool:
+        if not self.wait_for_disk():
+            return False
+        self.begin_round(self.t.round + 1)
+        return True
 
     def check_version(self, now: float) -> None:
         """Between rounds: remind the operator to restart a supervisor whose code was updated."""
@@ -1169,8 +1211,7 @@ class Supervisor:
             return True
         log(f"round {self.t.round}: wake: {why}")
         self.wait = None
-        self.begin_round(self.t.round + 1)
-        return True
+        return self.next_round()
 
     def resume_wait(self, now: float) -> bool:
         """A restart during a ``--wake-on`` wait keeps waiting instead of starting a round."""
@@ -1266,7 +1307,7 @@ class Supervisor:
                 log(f"round {self.t.round}: waiting on {wake['path']}, a ruling, or the deadline")
                 return True
             time.sleep(self.cfg.gap_s)
-            self.begin_round(self.t.round + 1)
+            return self.next_round()
         return True
 
     def run(self, *, allow_other: bool) -> None:
@@ -1283,7 +1324,8 @@ class Supervisor:
                 waiting = self.resume_timed_wait(time.time())
                 if waiting is not None and not self.wait_until(waiting):
                     return
-                self.begin_round(self.t.round + 1)
+                if not self.next_round():
+                    return
             try:
                 while True:
                     try:
