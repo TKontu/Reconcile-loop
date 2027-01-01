@@ -564,6 +564,120 @@ class StateTests(unittest.TestCase):
         self.assertTrue(sup.step())
         self.assertEqual((sup.t.nudges, sup.t.undelivered), (1, 0))
 
+    def quota_planner(self, models):
+        config = {"supervisor": {"planner": "agy", "models": models, "lane_harnesses": ["agy"]}}
+        for patch in (mock.patch.object(rs, "CONFIG", config), mock.patch.object(rs.time, "sleep"),
+                      mock.patch.object(rs.shutil, "which", side_effect=lambda name: name),
+                      mock.patch.object(rs, "main_sha", return_value="after")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        herdr = mock.Mock(spec=rs.Herdr)
+        herdr.run = lambda *_: (0, "{}")
+        herdr.new_tab.return_value = ("new", "pane")
+        herdr.prompt.return_value = (0, "")
+        herdr.agent.return_value = None
+        sup = self.quiet_supervisor(herdr)
+        sup.extra = ("--only-for-agy",)
+        sup.pin_model()
+        sup.t = tracker(main_at_start="before", no_advance=1)
+        sup.tab = "old"
+        sup.observe = mock.Mock(return_value=obs(600, limited=True, limit_until=T0 + 300000))
+        sup.audit_models = mock.Mock()
+        sup.log_usage = mock.Mock()
+        return sup
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_quota_switch_continues_same_round_on_authorized_planner(self, clock):
+        sup = self.quota_planner({"agy": {"planner": "gemini", "increment": "neon"},
+                                  "codex": {"planner": "astra", "increment": "sol"},
+                                  "claude": {"planner": "claude-opus-5-5"}})
+        self.assertTrue(sup.step())
+        sup.herdr.close_tab.assert_called_once_with("old")
+        launch = sup.herdr.start.call_args
+        self.assertEqual((launch.kwargs["planner"], launch.kwargs["model"]), ("codex", "astra"))
+        self.assertNotIn("--only-for-agy", str(launch))
+        prompt = sup.herdr.prompt.call_args.args[0]
+        self.assertIn("Resume round 4", prompt)
+        self.assertIn("Executor harnesses, in order of preference: codex", prompt)
+        self.assertEqual((sup.t.round, sup.t.no_advance, sup.t.main_at_start), (4, 1, "before"))
+        self.assertTrue(sup.t.had_limit)
+        self.assertEqual(rs._load(rs.STATE / "current.json")["planner"], "codex")
+        sup.begin_round(5)
+        self.assertEqual(sup.planner, "codex")
+        clock.return_value = T0 + 301000
+        sup.begin_round(6)
+        self.assertEqual((sup.planner, sup.planner_model), ("agy", "gemini"))
+        self.assertIn("--only-for-agy", str(sup.herdr.start.call_args))
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_exhausted_planners_wait_for_first_recovery_without_looping(self, clock):
+        sup = self.quota_planner({"agy": {"planner": "gemini"},
+                                  "codex": {"planner": "astra"},
+                                  "claude": {"planner": "claude-opus-5-5"}})
+        sup.step()
+        sup.observe.return_value = obs(700, limited=True, limit_until=T0 + 2000)
+        clock.return_value = T0 + 700
+        sup.step()
+        self.assertEqual(sup.planner, "claude")
+        sup.observe.return_value = obs(800, limited=True)
+        clock.return_value = T0 + 800
+        sup.step()
+        sup.step()
+        self.assertEqual(sup.herdr.start.call_count, 2)
+        clock.return_value = T0 + 2400
+        sup.observe.return_value = obs(2400, limited=True)
+        sup.step()
+        self.assertEqual(sup.planner, "codex")
+        self.assertEqual(sup.herdr.start.call_count, 3)
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_quota_skips_missing_cli_and_survives_supervisor_restart(self, clock):
+        sup = self.quota_planner({"agy": {"planner": "gemini"},
+                                  "codex": {"planner": "astra"},
+                                  "claude": {"planner": "claude-opus-5-5"}})
+        rs.shutil.which.side_effect = lambda name: None if name == "codex" else name
+        sup.step()
+        self.assertEqual(sup.planner, "claude")
+        sup.herdr.agent.return_value = {"name": rs.AGENT, "cwd": str(rs.ROOT)}
+        other = rs.Supervisor(CFG, (), sup.herdr)
+        other.pin_model()
+        self.assertTrue(other.adopt())
+        self.assertEqual((other.planner, other.planner_model), ("claude", "claude-opus-5-5"))
+        self.assertTrue(other.t.had_limit)
+        other.begin_round(5)
+        self.assertEqual(other.planner, "claude")
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_failed_fallback_launch_tries_another_authorized_cli(self, clock):
+        sup = self.quota_planner({"agy": {"planner": "gemini"},
+                                  "codex": {"planner": "astra"},
+                                  "claude": {"planner": "claude-opus-5-5"}})
+        sup.herdr.start.side_effect = [RuntimeError("CLI unavailable"), None]
+        sup.step()
+        self.assertEqual(sup.planner, "claude")
+        self.assertEqual(sup.herdr.start.call_count, 2)
+        sup.herdr.prompt.assert_called_once()
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_quota_respects_stop_and_completed_round(self, clock):
+        sup = self.quota_planner({"agy": {"planner": "gemini"}, "codex": {"planner": "astra"}})
+        (rs.STATE / "STOP_AFTER_ROUND").touch()
+        sup.step()
+        (rs.STATE / "STOP_AFTER_ROUND").unlink()
+        rs._dump(rs.STATE / "complete.json", {"round": 4, "outcome": "continue"})
+        sup.step()
+        sup.herdr.close_tab.assert_not_called()
+        sup.herdr.start.assert_not_called()
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_quota_never_promotes_a_lane_or_consult_model(self, clock):
+        sup = self.quota_planner({"agy": {"planner": "gemini"},
+                                  "claude": {"consult": "claude-fable-5-2"},
+                                  "codex": {"increment": "sol"}})
+        self.assertTrue(sup.step())
+        sup.herdr.close_tab.assert_not_called()
+        sup.herdr.start.assert_not_called()
+
     def test_a_limit_is_waited_out_then_its_chooser_closed_and_the_planner_asked_on(self):
         sent, pressed = [], []
 
