@@ -508,6 +508,7 @@ class StateTests(unittest.TestCase):
                 sup.check_version(now)
             self.assertEqual(tell.call_count, 2)
             self.assertIn("stop-after-round", tell.call_args.args[0])
+            self.assertNotIn("installer", tell.call_args.args[0])
             version.return_value = "newer-code"
             sup.check_version(5001)
             self.assertEqual(tell.call_count, 3)
@@ -522,6 +523,7 @@ class StateTests(unittest.TestCase):
             sup.check_version(2)
             tell.assert_called_once()
             self.assertIn("dry-run", tell.call_args.args[0])
+            self.assertIn(".agent/commands/loop-manager.md", tell.call_args.args[0])
             self.assertNotIn("stop-after-round", tell.call_args.args[0])
             lock.write_text(json.dumps({"shared": str(Path(rs.__file__).parent), "pack": "new"}))
             sup.check_version(3)

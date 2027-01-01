@@ -866,7 +866,8 @@ class Supervisor:
             return
         message = "Reconcile-loop update. "
         if pack:
-            message += "Run the shared installer --dry-run and refresh local instructions in isolation. "
+            message += ("Shared pack changed. Read .agent/commands/loop-manager.md in the pack "
+                        "named by .agent/pack.lock and run its installer --dry-run. ")
         if changed:
             message += "Runtime changed. If authorized use stop-after-round then resume with the same settings. "
         message += "Preserve stop requests, waits and carried lanes."
@@ -1942,7 +1943,7 @@ def manager_take(herdr: Herdr | None = None, old_pane: str = "", now: float | No
 def tell_manager(event: str, run: Run = _run) -> bool:
     """Prompt the loop manager's pane about a loop event, so the manager needs no timed check.
 
-    Sent on a round completion, a halt, an ``open`` item and a ``run`` that exits without a halt.
+    Sent on round completion, pack updates, halts, ``open`` items and a ``run`` exiting without a halt.
     Herdr queues the prompt while the manager is busy; a failure is only logged.
     """
     pane = manager_owner().get("pane")
