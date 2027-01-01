@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run the plan/execute/review/merge/reconcile/handoff loop, one fresh Claude session per round.
+"""Run the plan/execute/review/merge/reconcile/handoff loop, a fresh planner session each round.
 
-Optional add-on: the core workflow never depends on it. Needs POSIX, Herdr, Claude Code and an
+Optional add-on: the core workflow never depends on it. Needs POSIX, Herdr, a planner CLI and an
 authenticated `gh`. See .agent/supervisor.md.
 
-A plain process (no LLM) in its own Herdr pane. Each round gets a new ``claude`` process with a
+A plain process (no LLM) in its own Herdr pane. Each round gets a new planner process with a
 supervisor-chosen session id, so "cleared" holds by construction. Completion is an explicit,
 validated sentinel, never Herdr's ``idle``: an orchestrator waiting on CI is idle too.
 
@@ -13,8 +13,8 @@ this process ever closes is the one it created for the round's orchestrator.
 
 Watchdog: transcript silence or no outward progress (main, PR heads, round manifests) earns a
 nudge; only outward progress refunds nudges, so a heartbeat that merely keeps the transcript
-growing cannot wait forever. Exhausted nudges recycle the session. A usage-limit notice is waited
-out until the reset time it names, then the planner is asked to continue; a nudge that Herdr
+growing cannot wait forever. Exhausted nudges recycle the session. A planner at quota hands the same
+round to an available authorized planner, or waits for a reset if none is available; a nudge that Herdr
 could not deliver is not counted as silence. Repeated recycles, a frozen
 default branch or a planner's halt start a diagnosing round; only the same cause left unresolved
 twice in a row, or an operator stop, halts.
@@ -134,6 +134,7 @@ BRANCH = CONFIG.get("project", {}).get("default_branch", "main")
 # [supervisor] permission_mode in .agent/config.toml to choose another mode.
 PERMISSION_MODE = str(CONFIG.get("supervisor", {}).get("permission_mode") or "auto")
 PLANNER_KINDS = loop_models.HARNESSES  # preserve legacy planner CLI choices
+FALLBACKS = ("codex", "claude", "agy")  # OpenCode remains an explicit choice
 
 
 def planner_arguments(
@@ -316,12 +317,18 @@ def settle_planner_model(planner: str, model: str) -> str:
         sys.exit(f"refusing: {exc}")
 
 
-def harness_rules(config: dict[str, Any]) -> str:
+def harness_rules(config: dict[str, Any], unavailable: Sequence[str] = ()) -> str:
     """Round-prompt rules for `[supervisor] models` and `lane_harnesses`; empty without either."""
     sup = config.get("supervisor", {})
     table = loop_models.parse_table(config)
     lines = loop_models.prompt_rules(table)
     order = [str(h) for h in sup.get("lane_harnesses") or []]
+    if unavailable:
+        lines.append("- At quota: " + ", ".join(unavailable) + ". Do not dispatch new work there.")
+    if order and unavailable:
+        order = [h for h in order if h not in unavailable]
+        if not order:
+            order = [h for h in FALLBACKS if h not in unavailable and table.get(h, {}).get("increment")]
     if not order:
         return "\n".join(lines) + "\n" if lines else ""
     commands = sup.get("harness_commands", {})
@@ -518,8 +525,8 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
         return Action("wait", "blocked on a dialog")
     t.blocked_since = None
 
-    # A usage limit is waited out, not nudged: until the reset time the notice names, else for
-    # limit_max_s. Then the planner is asked to continue. Those prompts are bounded like nudges,
+    # Give the supervisor a deadline for switching or waiting for a reset (default limit_max_s).
+    # Then ask the planner to continue. Those prompts are bounded like nudges,
     # so a stale notice on a stuck session cannot hold the round forever.
     limited = o.limited and t.limit_probes < cfg.max_nudges
     if limited and t.limited_since is None and o.now - t.last_nudge < cfg.limit_margin_s:
@@ -536,7 +543,7 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
         else:
             end, reason = t.limited_since + cfg.limit_max_s, "usage limit"
         if o.now < end:
-            return Action("wait", reason)
+            return Action("wait", reason, cause="planner-limit", until=end)
         _limit_over(t, o.now)
         t.limit_probes += 1
         return Action("resume", "the usage limit should have reset")
@@ -823,6 +830,9 @@ class Supervisor:
             raise ValueError(f"unsupported planner harness: {self.planner}")
         self.planner_model = planner_model or str(sup.get("planner_model", ""))
         self.planner_effort = planner_effort or str(sup.get("planner_effort", ""))
+        self.preferred = self.planner, self.planner_model
+        self.limits: dict[str, float] = {}
+        self.pending_round: tuple[int, bool] | None = None
         self.prompt = prompt
         self.cfg, self.extra, self.herdr = cfg, tuple(extra), herdr or Herdr()
         self.t = Tracker()
@@ -881,6 +891,41 @@ class Supervisor:
         """Settle the planner's model before anything starts; never the CLI's own default."""
         named, self.extra = loop_models.take_model(self.extra)
         self.planner_model = settle_planner_model(self.planner, self.planner_model or named)
+        self.preferred = self.planner, self.planner_model
+        saved = _load(STATE / "planner-limits.json") or {}
+        self.limits = {h: until for h, until in saved.items()
+                       if h in PLANNER_KINDS and isinstance(until, (int, float)) and until > time.time()}
+
+    def available_planner(self, now: float) -> tuple[str, str] | None:
+        """Only explicit planner roles authorize failover, in the effective project profile."""
+        primary, pinned = self.preferred
+        table = loop_models.parse_table(CONFIG)
+        for kind in dict.fromkeys((primary, *FALLBACKS)):
+            if self.limits.get(kind, 0) > now:
+                continue
+            if kind == primary:
+                return kind, pinned
+            models = table.get(kind, {}).get("planner")
+            if not models or re.search("fable|carbon-high|hydrogen", models[0], re.I):
+                continue
+            if shutil.which(kind):
+                return kind, loop_models.resolve(table, kind, "planner")
+        return None
+
+    def divert(self, now: float, until: float) -> bool:
+        """Continue the interrupted round without ending the round or touching its lanes."""
+        if self.limits.get(self.planner) != until:
+            self.limits[self.planner] = until
+            _dump(STATE / "planner-limits.json", self.limits)
+        if not self.available_planner(now) or stop_requested(now) or read_sentinel(self.t.round):
+            return False
+        self.end_session()
+        if self.herdr.agent() is not None:
+            raise RuntimeError("previous planner still present after quota handoff")
+        self.audit_models(now)
+        self.log_usage()
+        self.begin_round(self.t.round, resume=True)
+        return True
 
     def audit_models(self, now: float) -> None:
         """After a round: one dashboard issue when a loop session ran on a model no role lists.
@@ -923,24 +968,50 @@ class Supervisor:
         if others and not allow_other:
             sys.exit(f"refusing: other planner sessions are working in {ROOT}: {others}")
 
-    def begin_round(self, round_no: int) -> None:
-        (STATE / "complete.json").unlink(missing_ok=True)
+    def begin_round(self, round_no: int, *, resume: bool = False) -> None:
+        now = time.time()
+        self.pending_round = None
+        while candidate := self.available_planner(now):
+            if resume and ((STATE / "STOP").exists() or read_sentinel(round_no)):
+                return
+            self.planner, self.planner_model = candidate
+            if resume or self.planner != self.preferred[0]:
+                message = f"Round {round_no} quota handoff to {self.planner} ({self.planner_model})"
+                log(message)
+                news("watchdog", message)
+            old_tab = self.tab
+            try:
+                self.launch_planner(round_no, resume)
+                return
+            except RuntimeError as exc:
+                if not self.limits or self.herdr.agent() is not None:
+                    raise  # never start over a possibly live planner
+                if self.tab != old_tab:
+                    self.herdr.close_tab(self.tab)
+                self.limits[self.planner] = now + max(self.cfg.limit_margin_s, 60)
+                news("issue", f"{self.planner} failed to launch during quota handoff")
+                log(f"planner launch failed: {exc}")
+        self.pending_round = round_no, resume
+
+    def launch_planner(self, round_no: int, resume: bool) -> None:
+        if not resume:
+            (STATE / "complete.json").unlink(missing_ok=True)
         self.session = str(uuid.uuid4())
         self.tab, pane = self.herdr.new_tab()
         self.activity, self.activity_marker = 0.0, None
         now = time.time()
-        sha = main_sha(self.herdr.run)
+        sha = self.t.main_at_start if resume else main_sha(self.herdr.run)
         _dump(
             STATE / "current.json",
             {"round": round_no, "session": self.session, "tab": self.tab, "started": now,
              "main_at_start": sha, "planner": self.planner, "model": self.planner_model,
-             **{key: getattr(self.t, key) for key in KEPT_ACROSS_RESTART}},
+             "had_limit": resume, **{key: getattr(self.t, key) for key in KEPT_ACROSS_RESTART}},
         )  # fmt: skip
         keep = dataclasses.asdict(self.t)
         keep.update(
             round=round_no, started=now, last_progress=now, last_nudge=0.0, nudges=0,
             blocked_since=None, done_since=None, limited_since=None, main_at_start=sha,
-            limit_until=None, limit_probes=0, limited_total=0.0, had_limit=False, undelivered=0,
+            limit_until=None, limit_probes=0, limited_total=0.0, had_limit=resume, undelivered=0,
         )  # fmt: skip
         self.t = Tracker(**keep)
         time.sleep(2)  # the new tab's shell must reach its prompt
@@ -950,25 +1021,32 @@ class Supervisor:
             pinned = loop_models.launch_args(
                 loop_models.parse_table(CONFIG), self.planner, self.planner_model, "planner"
             )[2:]  # without the model flag, which planner_arguments adds
+            primary = self.planner == self.preferred[0]
             self.herdr.start(
                 pane,
                 self.session,
                 round_no,
-                (*self.extra, *pinned),
+                (*(self.extra if primary else ()), *pinned),
                 planner=self.planner,
                 model=self.planner_model,
-                effort=self.planner_effort,
+                effort=self.planner_effort if primary else "",
             )
         text = self.prompt.format(
             round=round_no, script=entry(SCRIPT), lane_prefix=LANE_PREFIX, lanes=entry("lanes.py")
         )
-        text += harness_rules(CONFIG)
+        text += harness_rules(CONFIG, [h for h, until in self.limits.items() if until > now])
+        if resume:
+            text = (
+                f"Resume round {round_no} after a planner quota interruption. Read the current "
+                "ledger, supervisor news and rulings, lane status, PRs and handoff first. "
+                "Continue unfinished work only. Do not duplicate assignments or repeat merges.\n"
+            ) + text
         if self.t.diagnosing:
             text = DIAGNOSE_PROMPT.format(reason=self.t.diagnose_reason) + text
         rc, out = self.herdr.prompt(text)
         if rc:
             raise RuntimeError(f"round prompt refused: {out[:300]}")
-        news("round", f"Round {round_no} started")
+        news("round", f"Round {round_no} {'resumed' if resume else 'started'}")
         log(f"round {round_no} started session={self.session} tab={self.tab} main={sha[:8]}")
 
     def adopt(self) -> bool:
@@ -982,9 +1060,12 @@ class Supervisor:
                 f"refusing: agent {AGENT} belongs to {agent.get('cwd')}; set [supervisor] name"
             )
         self.session, self.tab = cur["session"], cur["tab"]
+        if cur.get("planner") and cur.get("model"):
+            self.planner, self.planner_model = cur["planner"], cur["model"]
         now = time.time()
         self.t = Tracker(round=cur["round"], started=cur["started"], last_progress=now,
                          main_at_start=cur.get("main_at_start", ""),
+                         had_limit=cur.get("had_limit", False),
                          **{key: cur[key] for key in KEPT_ACROSS_RESTART if key in cur})  # fmt: skip
         log(f"adopted round {cur['round']} session={self.session}")
         return True
@@ -1218,9 +1299,19 @@ class Supervisor:
         now = time.time()
         if self.wait is not None:
             return self.step_wait(now)
+        if self.pending_round:
+            if (STATE / "STOP").exists() or stop_requested(now):
+                self.halt("operator stop")
+                return False
+            number, resume = self.pending_round
+            self.begin_round(number, resume=resume)
+            return True
         self.refresh_progress(now)
         self.check_dead_lanes(now)
         action = decide(self.cfg, self.t, self.observe(now))
+        if action.kind == "wait" and action.cause == "planner-limit" and action.until:
+            if self.divert(now, action.until):
+                return True
         if action.kind != "wait" or action.reason != self.print_last:
             log(f"round {self.t.round}: {action.kind} {action.reason}")
             if action.kind == "wait" and action.reason.startswith("usage limit"):
