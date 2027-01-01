@@ -18,6 +18,67 @@ sys.modules["lanes"] = lanes  # dataclasses resolve annotations through sys.modu
 _spec.loader.exec_module(lanes)
 
 
+class SweepBuildsTests(unittest.TestCase):
+    """Build output outside the worktrees: removed once idle and unused, everything else kept."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.now = time.time()
+
+    def make(self, name, marker="debug/.cargo-lock", age=4 * 3600):
+        path = self.base / name
+        (path / marker).parent.mkdir(parents=True, exist_ok=True)
+        (path / marker).write_text("")
+        (path / "debug" / "big.rlib").parent.mkdir(parents=True, exist_ok=True)
+        (path / "debug" / "big.rlib").write_bytes(b"x" * 2048)
+        stamp = self.now - age
+        for folder, _dirs, files in os.walk(path):
+            for f in [*files, "."]:
+                os.utime(os.path.join(folder, f), (stamp, stamp))
+        return path
+
+    def test_idle_unused_target_dirs_go_and_the_rest_stay(self):
+        old = self.make("r26-a31")
+        tagged = self.make("gate-180", marker="target/CACHEDIR.TAG")
+        recent = self.make("r26-a89", age=600)
+        used = self.make("r26-a90")
+        tree = self.make("lane-tree")
+        (tree / ".git").write_text("gitdir: elsewhere")
+        plain = self.base / "evidence"
+        plain.mkdir()
+        (plain / "run.log").write_text("keep")
+        places = [old, tagged, recent, used, tree, plain]
+        refs = [f"cargo test CARGO_TARGET_DIR={used}"]
+
+        dry = lanes.sweep_builds(places, go=False, refs=refs, now=self.now)
+        self.assertEqual([line.split(" (")[0] for line in dry],
+                         [f"would remove build dir {old}", f"would remove build dir {tagged}"])  # fmt: skip
+        self.assertTrue(old.exists())
+
+        done = lanes.sweep_builds(places, go=True, refs=refs, now=self.now)
+        self.assertTrue(all(line.startswith("removed build dir ") for line in done))
+        self.assertFalse(old.exists() or tagged.exists())
+        self.assertTrue(recent.exists() and used.exists() and tree.exists() and plain.exists())
+
+    def test_without_a_process_list_nothing_is_removed(self):
+        old = self.make("r26-a31")
+        self.assertEqual(lanes.sweep_builds([old], go=True, refs=None, now=self.now),
+                         ["build dirs skipped: no process list"])  # fmt: skip
+        self.assertTrue(old.exists())
+
+    def test_proc_refs_reads_cwd_cmdline_and_target_dir(self):
+        proc = self.base / "proc"
+        (proc / "42").mkdir(parents=True)
+        os.symlink("/home/dev/lanes/hub/r1", proc / "42" / "cwd")
+        (proc / "42" / "cmdline").write_bytes(b"cargo\0test\0")
+        (proc / "42" / "environ").write_bytes(b"A=1\0CARGO_TARGET_DIR=/tmp/mphub-r1\0")
+        (proc / "self").mkdir()
+        self.assertEqual(lanes._proc_refs(proc), ["/home/dev/lanes/hub/r1", "cargo test ", "/tmp/mphub-r1"])
+        self.assertIsNone(lanes._proc_refs(self.base / "missing"))
+
+
 class FakeWorld:
     """Scripted git, gh, Herdr and process table; records every command it is asked to run."""
 

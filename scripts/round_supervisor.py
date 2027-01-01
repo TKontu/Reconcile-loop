@@ -225,6 +225,9 @@ decisions in HANDOFF.md.
 - After /merge-round and again before /handoff run python3 {lanes} cleanup --go. It closes
   finished lanes' tabs and removes their worktrees by rule; carry every lane it holds, with its
   reason, in HANDOFF.md. Never close lane tabs or remove lane worktrees by hand.
+- Build inside the lane's worktree (its own target/), which cleanup removes with it. Do not point
+  CARGO_TARGET_DIR or other build output at /tmp or a shared folder; cleanup deletes a cargo target
+  dir outside the worktrees once it has been idle 3 hours.
 - HANDOFF.md must name every carried lane: its tab, owner, what it is doing, how to check it, what
   resource it holds, whether it can be resumed, and that it carries over.
 - HANDOFF.md ends with one line under "## Main path", on a halt too: the first unfinished step of
@@ -999,7 +1002,7 @@ class Supervisor:
             return
         try:
             loop_models.track_lanes(STATE / "models_audit.json", ROOT)  # the audit reads lane logs
-            report = mod.cleanup(root=ROOT, go=True)
+            report = mod.cleanup(root=ROOT, go=True, builds=True)
         except Exception as exc:  # noqa: BLE001 - housekeeping never stops the loop
             log(f"lane cleanup failed: {exc!r}")
             return
