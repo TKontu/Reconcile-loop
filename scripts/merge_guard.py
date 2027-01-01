@@ -14,7 +14,7 @@ reviewed head and changes no operator-owned path. GitHub re-checks the head at m
 and whether a PR decides an operator-owned question are the planner's duties; this script cannot
 see them.
 
-Operator-owned paths: `.agent/config.toml`, `.claude/*` and this script always, plus any
+Operator-owned paths: `.agent/config.toml`, `.claude/*`, this script and push_branch.py always, plus any
 `[merge_guard] operator_paths` (glob patterns; a plain directory covers everything under it).
 Nothing else is locked: plan work and tactical detours merge; a PR that reverses the plan or
 drifts from the end vision is the planner's call to hold, which no path rule can see.
@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(os.environ.get("ROUND_SUPERVISOR_ROOT", Path(__file__).resolve().parents[1]))
-ALWAYS = (".agent/config.toml", ".claude/*", "scripts/merge_guard.py")
+ALWAYS = (".agent/config.toml", ".claude/*", "scripts/merge_guard.py", "scripts/push_branch.py")
 METHODS = ("merge", "squash", "rebase")
 LEDGER = ROOT / ".agent-runs"
 FAILED_CI = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}

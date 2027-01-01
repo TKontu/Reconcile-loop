@@ -54,6 +54,16 @@ Hand over with [manager-handoff](manager-handoff.md); it is separate from the lo
   longer exists (after a restart), report it and check the lane's result file and PR.
 - Do not press the loop's stop controls or clear a halt unless the operator asks. A standing watch
   the operator set up (below) is such a request, within its own conditions.
+- Never clear an operator halt: a HALT whose reason is `operator stop` or `operator stop after
+  round`, or any halt the supervisor told you is an operator halt (`stop`, `halt-all`). Only the
+  operator clears it. While it stands, do not restart the loop, start lanes or merge, whatever a
+  standing watch says. A `stop` or `stop-after-round` you run yourself, for a restart, is recorded
+  as a `manager stop` instead.
+- Notices are news, never questions. Ask the operator only what is theirs: epistemic, critical
+  (irreversible, legal, spending, credentials, or only the operator can do it) or a goal question.
+  Decide anything else as recommended and record it as a decision. A repo with a `[goal]` and no
+  red rows it owns goal-waits (`--cause goal-blocked`, a success needing nothing from you); do not
+  ask the operator "what next?".
 - Exception the operator may delegate: merging PRs in a second repository (for example a private
   scope or data repo) that the planner may not merge itself. The planner posts a dashboard `open`
   note naming the PR once its review passed. Merge only on that note, only when the note says it is
@@ -88,7 +98,8 @@ supervisor's `run` process. Skip unchanged things and do not re-read full logs o
 time; stalls inside a round are the supervisor watchdog's job, and it halts (which prompts you) when
 it cannot clear them. Restart the loop without asking when any of these holds:
 
-- a HALT is set, or no supervisor `run` process is alive;
+- a HALT is set, or no supervisor `run` process is alive, unless it is an operator halt (see
+  Boundary): that one stays until the operator clears it;
 - repeated refusals of the same approval. A loop that `supervisor.log` shows "waiting on <path>" is
   not stuck: leave it while the path's run is alive (its process lives and its log or job queue
   moves), however long that takes;

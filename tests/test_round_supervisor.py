@@ -1215,9 +1215,24 @@ class ManagerTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):  # fmt: skip
             self.assertEqual(rs.main(["stop"]), 3)
         self.assertFalse((self.tmp / "STOP").exists())
+        self.sent.clear()  # the takeovers' handover prompts
         with mock.patch.object(rs, "Herdr", lambda: herdr), mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}):
             self.assertEqual(rs.main(["stop"]), 0)
         self.assertTrue((self.tmp / "STOP").exists())
+        self.assertEqual((self.tmp / "STOP").read_text(), "manager\n")  # its own stop: a restart
+        self.assertEqual(self.sent, [])
+        with mock.patch.object(rs, "Herdr", lambda: herdr), mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p7"}):
+            self.assertEqual(rs.main(["stop"]), 0)  # the operator's own pane: an operator halt
+        self.assertEqual((self.tmp / "STOP").read_text(), "")
+        self.assertEqual([c[3] for c in self.sent], ["w1:p2", rs.names_of(self.tmp)["agent"]])
+        self.assertIn(rs.OPERATOR_HALT, self.sent[0][4])
+        self.assertEqual(self.sent[1][4], rs.PLANNER_HALT)
+        sup = rs.Supervisor(CFG, (), herdr)
+        (self.tmp / "STOP").write_text("manager\n")
+        with mock.patch.object(rs, "tell_manager") as tell:
+            sup.halt("operator stop")
+        self.assertEqual(json.loads((self.tmp / "HALT").read_text())["reason"], "manager stop")
+        self.assertNotIn(rs.OPERATOR_HALT, tell.call_args.args[0])
 
 
 class TimedWaitRestartTests(unittest.TestCase):
@@ -1433,7 +1448,7 @@ class HaltAllTests(unittest.TestCase):
                 state.mkdir(parents=True)
                 (state / "lock").touch()
             (root / "plain").mkdir()
-            with (states["live"] / "lock").open("a") as held:
+            with (states["live"] / "lock").open("a") as held, mock.patch.object(rs, "tell_halt"):
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
@@ -1445,6 +1460,63 @@ class HaltAllTests(unittest.TestCase):
                     rs.main(["halt-all", "--root", tmp, "--after-round"])
                 self.assertTrue((states["live"] / "STOP_AFTER_ROUND").exists())
             self.assertFalse((root / "plain" / ".agent-runs").exists())
+
+    def test_halt_all_tells_each_manager_and_round_not_to_clear_or_carry_on(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "live"
+            state = repo / ".agent-runs" / "supervisor"
+            state.mkdir(parents=True)
+            (state / "lock").touch()
+            (repo / ".agent-runs" / "loop-manager").mkdir()
+            (repo / ".agent-runs" / "loop-manager" / "owner.json").write_text('{"pane": "w9:p1"}')
+            (state / "STOP").write_text("manager\n")  # an earlier restart's stop
+            sent = []
+            record = lambda cmd, _t: sent.append(list(cmd)) or (0, "{}")  # noqa: E731
+            with (state / "lock").open("a") as held, mock.patch.dict(os.environ, {"HERDR_PANE_ID": ""}):
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rs.halt_all(Path(tmp), run=record)
+                self.assertEqual([c[3] for c in sent], ["w9:p1", "round-planner-live"])
+                self.assertIn("Loop live: operator halt: do not clear it", sent[0][4])
+                self.assertIn("start lanes or merge", sent[0][4])
+                self.assertEqual(sent[1][4], rs.PLANNER_HALT)
+                self.assertEqual((state / "STOP").read_text(), "")  # now an operator halt
+                sent.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rs.halt_all(Path(tmp), after_round=True, run=record)
+                self.assertEqual([c[3] for c in sent], ["w9:p1"])  # the round may finish
+                self.assertIn("after the current round", sent[0][4])
+
+    def test_operator_flags_take_precedence_over_a_pending_manager_request(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)), \
+                mock.patch.object(rs, "ROOT", Path(tmp)), mock.patch.object(rs, "tell_manager"), \
+                mock.patch.object(rs, "tell_halt"), contextlib.redirect_stdout(io.StringIO()):  # fmt: skip
+            state = Path(tmp)
+            (state / "loop-manager").mkdir()
+            with mock.patch.object(rs, "manager_dir", lambda root=None: state / "loop-manager"):
+                (state / "loop-manager" / "owner.json").write_text('{"pane": "w1:p2"}')
+                with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}):
+                    rs.main(["stop-after-round"])  # the manager plans a restart
+                self.assertTrue(rs.stopped_by_manager())
+                (state / "STOP").write_text("")  # then halt-all (or the operator's stop) arrives
+                self.assertFalse(rs.stopped_by_manager())
+                sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+                sup.halt("operator stop")
+                self.assertEqual(json.loads((state / "HALT").read_text())["reason"], "operator stop")
+                with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}):
+                    rs.main(["stop"])  # a later manager stop does not overwrite it
+                self.assertEqual((state / "STOP").read_text(), "")
+
+    def test_an_operator_stop_halt_tells_the_manager_not_to_clear_it(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)), \
+                mock.patch.object(rs, "tell_manager") as tell, contextlib.redirect_stdout(io.StringIO()):  # fmt: skip
+            sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+            sup.halt("operator stop")
+            sup.halt("unresolved after diagnosis: no-advance")
+        self.assertIn(rs.OPERATOR_HALT, tell.call_args_list[0].args[0])
+        self.assertNotIn(rs.OPERATOR_HALT, tell.call_args_list[1].args[0])
 
 
 class DashboardTests(unittest.TestCase):
@@ -1791,6 +1863,117 @@ class PlannerHarnessTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("--planner=agy", captured[0])
         self.assertIn("--planner-effort=high", captured[0])
+
+
+class GoalTests(unittest.TestCase):
+    """[goal] repos: selection or goal wait, the open-item class; without [goal] nothing changes."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.status = self.tmp / "status.json"
+        self.rows({"r1": {"state": "green", "owner": "me", "detail": "x"},
+                   "r2": {"state": "red", "owner": "other", "detail": "y"}})  # fmt: skip
+        self.goal = {"goal": {"repo": "me", "status": str(self.status), "file": "goal.toml"}}
+        for name in ("STATE", "ROOT"):
+            patcher = mock.patch.object(rs, name, self.tmp)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def rows(self, rows):
+        self.status.write_text(json.dumps({"rows": rows}))
+
+    def complete(self, outcome="wait", cause=rs.GOAL_CAUSE, config=None, **kw):
+        (self.tmp / "current.json").write_text(json.dumps({"round": 7, "started": 1.0}))
+        (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
+        with mock.patch.object(rs, "CONFIG", self.goal if config is None else config), \
+                contextlib.redirect_stderr(io.StringIO()):  # fmt: skip
+            return rs.complete(outcome, "no red row is workable", lambda _c, _t: (0, ""), cause=cause, **kw)
+
+    def test_the_prompt_selects_only_owned_red_rows_and_is_unchanged_without_a_goal(self):
+        prompt = rs.ROUND_PROMPT.format(round=1, script="s", lane_prefix="p-", lanes="l")
+        self.assertEqual(rs.goal_rules(prompt, {}), prompt)
+        self.rows({"r1": {"state": "red", "owner": "me"}, "r2": {"state": "red", "owner": "other"}})
+        goal = rs.goal_rules(prompt, self.goal)
+        self.assertNotIn(rs.BACKLOG_STEP, goal)
+        self.assertIn(rs.GOAL_STEP, goal)
+        self.assertIn("its red rows now: r1.", goal)
+        self.assertIn("--cause goal-blocked", goal)
+        self.assertIn("--class epistemic|critical|goal", goal)
+        self.status.unlink()
+        self.assertIn("cannot be read", rs.goal_rules(prompt, self.goal))
+
+    def test_a_goal_wait_needs_a_plain_wait_and_no_owned_red_row(self):
+        self.assertEqual(self.complete(outcome="continue"), 2)
+        self.assertEqual(self.complete(until="2030-01-01T08:00:00Z"), 2)
+        self.rows({"r1": {"state": "red", "owner": "me"}})
+        with contextlib.redirect_stderr(io.StringIO()) as err, mock.patch.object(rs, "CONFIG", self.goal):
+            (self.tmp / "current.json").write_text(json.dumps({"round": 7, "started": 1.0}))
+            (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
+            self.assertEqual(rs.complete("wait", "r", lambda _c, _t: (0, ""), cause=rs.GOAL_CAUSE), 1)
+        self.assertIn("assign --row r1", err.getvalue())
+        self.assertIsNone(rs.read_sentinel(7))  # no baseline recorded
+        self.status.unlink()
+        self.assertEqual(self.complete(), 1)  # an unreadable status cannot be waited on
+
+    def test_without_a_goal_goal_blocked_is_an_ordinary_wait_cause(self):
+        self.assertEqual(self.complete(config={}), 0)
+        sentinel = rs.read_sentinel(7)
+        self.assertNotIn("goal", sentinel)
+        self.assertEqual(rs.decide(CFG, tracker(round=7), obs(60, sentinel=sentinel)).kind, "wait_requested")
+
+    def test_a_goal_wait_resets_the_no_advance_breaker_even_when_diagnosing(self):
+        t = tracker(main_at_start="a", no_advance=CFG.max_no_advance, diagnosing=True,
+                    last_cause="no-advance", repeats=1)  # fmt: skip
+        self.assertIsNone(rs.after_round(CFG, t, recycled=False, main_sha="a", waited=True, goal_wait=True))
+        self.assertEqual((t.no_advance, t.last_cause, t.repeats), (0, "", 0))
+        route = rs.between_rounds(CFG, t, rs.Action("next", "round complete: goal wait"), None)
+        self.assertEqual(route.kind, "next")
+        self.assertFalse(t.diagnosing)
+        plain = tracker(main_at_start="a", no_advance=CFG.max_no_advance - 1)
+        self.assertIsNotNone(rs.after_round(CFG, plain, recycled=False, main_sha="a"))  # unchanged
+
+    def test_a_goal_wait_is_a_success_and_waits_for_its_rows_the_goal_file_or_a_ruling(self):
+        self.assertEqual(self.complete(), 0)
+        sentinel = rs.read_sentinel(7)
+        self.assertEqual(rs.decide(CFG, tracker(round=7), obs(60, sentinel=sentinel)).kind, "next")
+        self.assertIsNone(rs.after_round(CFG, tracker(main_at_start="a"), recycled=False,
+                                         main_sha="a", waited=True))  # fmt: skip
+        begun = []
+        with mock.patch.object(rs, "CONFIG", self.goal):
+            sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+            sup.begin_round = begun.append
+            self.assertTrue(sup.resume_wait(rs.time.time() + 10 * 86400))  # no time limit
+            self.rows({"r1": {"state": "green", "owner": "me", "detail": "x"},
+                       "r2": {"state": "green", "owner": "other", "detail": "y"}})  # fmt: skip
+            self.assertTrue(sup.step())
+            self.assertEqual(begun, [])  # another repo's row changed
+            self.rows({"r1": {"state": "red", "owner": "me", "detail": "new failure"},
+                       "r2": {"state": "green", "owner": "other", "detail": "y"}})  # fmt: skip
+            self.assertTrue(sup.step())
+            self.assertEqual(begun, [8])
+            wait = rs.wait_of(rs.read_sentinel(7), rs.time.time())
+            wait["goal"] = rs.goal_signature()
+            self.assertEqual(rs.wake_reason(wait, rs.time.time()), "")
+            (self.tmp / "goal.toml").write_text("[[row]]\n")
+            self.assertEqual(rs.wake_reason(wait, rs.time.time()), "the goal rows or the goal file changed")
+            wait["goal"] = rs.goal_signature()
+            rs.news("ruling", "work on r2 instead", "R-2")
+            self.assertEqual(rs.wake_reason(wait, rs.time.time()), "an unseen ruling")
+
+    def test_open_needs_a_class_only_with_a_goal(self):
+        with mock.patch.object(rs, "CONFIG", self.goal), contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(rs.note("open", "What next?", "Q-1", "", "goal-wait"), 2)
+            self.assertIn("--kind decision", err.getvalue())
+            self.assertEqual(rs.note("open", "Rotate the key?", "Q-2", "", "keep it", "critical"), 0)
+        self.assertEqual(rs.read_news()[-1]["class"], "critical")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rs.note("open", "x", "Q-3", "", "d", "urgent"), 2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rs.note("open", "What next?", "Q-4", "", "goal-wait"), 0)  # no [goal]
+        self.assertNotIn("class", rs.read_news()[-1])
 
 
 if __name__ == "__main__":

@@ -23,6 +23,10 @@ Write each spec using [the assignment template](../../templates/assignment.md), 
 python3 scripts/round.py assign ROUND A1 --item TASK-1 --branch task/short-name --spec /path/to/spec.md
 ```
 
+In a repo with a `[goal]` in `.agent/config.toml`, add `--row ID` (a red goal row this repo owns)
+or `--repair A1` (a repair of an in-flight assignment); nothing else is assigned. With neither, plan
+nothing: the round ends in a goal wait (see `.agent/supervisor.md`, Goal rows).
+
 The generated packet includes identity/base and is bound by one stored SHA-256. Inspect its scope,
 resource access and complete acceptance. Provision required ignored artifacts securely. The packet
 must work in an isolated checkout without the planner's local files. Deliver the packet unchanged,
