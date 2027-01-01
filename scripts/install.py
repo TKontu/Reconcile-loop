@@ -58,6 +58,16 @@ if __name__ == "__main__":
     runpy.run_path(str(SHARED), run_name="__main__")
 '''
 RENAMED = {".agent/LICENSE": "LICENSE"}
+# Claude Code permission rules for actions the pack already delegates to rounds (merge through the
+# guard, push the loop's own branches), so its approval layer does not ask the operator about them.
+# agy and Codex sessions start approval-free (loop_models.UNATTENDED) and have no such list here.
+SETTINGS = ".claude/settings.json"
+LOOP_BRANCHES = ("task/", "reconcile/", "records/")
+DELEGATED = {
+    "allow": ["Bash(python3 scripts/merge_guard.py:*)"]
+    + [f"Bash(git push {flag}origin {prefix}*)" for prefix in LOOP_BRANCHES for flag in ("", "-u ")],
+    "deny": ["Bash(gh pr merge:*)", "Bash(git push *--force*)", "Bash(git push * -f*)"],
+}
 IGNORED = [".agent-runs/", "HANDOFF.md", "*.pid", "*.sock"]
 
 
@@ -162,6 +172,31 @@ def apply(repo, files, locked, actions):
     return recorded
 
 
+def delegate(repo, granted, dry_run):
+    """Add the DELEGATED rules to the project's Claude settings; return every rule now granted.
+
+    A rule recorded in the lock but missing from the file was removed on purpose and stays out.
+    """
+    path = repo / SETTINGS
+    try:
+        settings = json.loads(path.read_text()) if path.exists() else {}
+        permissions = settings.setdefault("permissions", {})
+        lists = {key: permissions.setdefault(key, []) for key in DELEGATED}
+    except (ValueError, AttributeError):
+        print(f"keep: {SETTINGS} is not a JSON settings object; add the delegated rules by hand")
+        return granted
+    added = [(key, rule) for key, rules in DELEGATED.items() for rule in rules
+             if rule not in lists[key] and rule not in granted]  # fmt: skip
+    for key, rule in added:
+        lists[key].append(rule)
+    if added:
+        print(f"permissions: {SETTINGS} +{len(added)} rules for delegated actions")
+        if not dry_run:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(settings, indent=2) + "\n")
+    return sorted({*granted, *(rule for _, rule in added)})
+
+
 def ignore(repo):
     path = repo / ".gitignore"
     lines = path.read_text().splitlines() if path.exists() else []
@@ -196,6 +231,9 @@ def install(repo, pack, args, *, source, ref):
     for action, name in actions:
         if action != "same":
             print(f"{action}: {name}")
+    granted = previous.get("permissions", [])
+    if "claude" in components:
+        granted = delegate(repo, granted, args.dry_run)
     if args.dry_run:
         return 0
     recorded = apply(repo, files, locked, actions)
@@ -203,6 +241,8 @@ def install(repo, pack, args, *, source, ref):
             "components": components, "files": recorded}  # fmt: skip
     if shim:
         lock["shared"] = str(pack / "scripts")
+    if granted:
+        lock["permissions"] = granted
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n")
     ignore(repo)

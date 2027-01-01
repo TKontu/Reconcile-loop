@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -62,6 +63,61 @@ def save(path, data):
         handle.flush()
         os.fsync(handle.fileno())
     temporary.replace(path)
+
+
+def goal_section(config):
+    """The optional [goal] section: the repo's owner id plus a status file or a status command.
+
+    None without one; then the goal rules (assign --row/--repair, the fix cap) do not apply.
+    """
+    goal = config.get("goal")
+    if goal is None:
+        return None
+    require(isinstance(goal, dict) and text(goal.get("repo")), "[goal] needs repo = <owner id>")
+    command = goal.get("command")
+    require(
+        text(goal.get("status"))
+        or (isinstance(command, list) and command and all(text(arg) for arg in command)),
+        '[goal] needs status = "<path>" or command = [argv printing the status JSON]',
+    )
+    return goal
+
+
+def goal_config(repo):
+    try:
+        return goal_section(tomllib.loads((repo / ".agent" / "config.toml").read_text()))
+    except FileNotFoundError:
+        return None
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f".agent/config.toml: {error}") from None
+
+
+def goal_rows(goal, repo):
+    """Row id -> row ({state, owner, detail, ...}) from the goal's status JSON.
+
+    The JSON is {"rows": {id: row}}, {"rows": [row with id]} or that list alone.
+    """
+    if goal.get("command"):
+        done = subprocess.run(
+            goal["command"], cwd=repo, capture_output=True, text=True, timeout=120, check=False
+        )
+        require(done.returncode == 0, f"goal command failed: {done.stderr.strip()[:200]}")
+        data = json.loads(done.stdout)
+    else:
+        data = read(repo / Path(goal["status"]).expanduser())
+    rows = data.get("rows") if isinstance(data, dict) else data
+    if isinstance(rows, list):
+        rows = {row.get("id"): row for row in rows if isinstance(row, dict)}
+    require(isinstance(rows, dict), "Goal status needs rows")
+    return {key: row for key, row in rows.items() if isinstance(row, dict)}
+
+
+def repairs(manifest, name):
+    """Repair results for an assignment: its results after the first, plus its repairs' results."""
+    own = max(0, len(manifest["assignments"][name]["results"]) - 1)
+    return own + sum(
+        len(a["results"]) for a in manifest["assignments"].values() if a.get("repair") == name
+    )
 
 
 def bound_packet(root, assignment):
@@ -163,6 +219,28 @@ def assign(repo, root, manifest, args):
         ),
         "Item or branch already assigned",
     )
+    goal = goal_config(repo)
+    if args.row:
+        require(goal, "--row needs a [goal] section in .agent/config.toml")
+        row = goal_rows(goal, repo).get(args.row)
+        require(row, f"Goal row {args.row} is not in the goal status")
+        require(
+            row.get("owner") == goal["repo"],
+            f"Goal row {args.row} is owned by {row.get('owner')}, not {goal['repo']}",
+        )
+        require(row.get("state") == "red", f"Goal row {args.row} is {row.get('state')}, not red")
+    if args.repair:
+        target = assignments.get(args.repair)
+        require(
+            target and target["state"] not in {"merged", "cancelled"},
+            f"--repair {args.repair} names no in-flight assignment of this round",
+        )
+    require(
+        not goal or bool(args.row) != bool(args.repair),
+        "This repo has a [goal]: assign --row <a red row it owns> or --repair <an in-flight "
+        "assignment>; with neither, end the round in a goal wait (complete --outcome wait "
+        "--cause goal-blocked)",
+    )
     spec = Path(args.spec).read_text()
     require(spec.strip(), "Assignment spec is empty")
     relative = f"prompts/{args.assignment}.md"
@@ -186,6 +264,11 @@ def assign(repo, root, manifest, args):
         "state": "assigned",
         "results": [],
     }
+    if args.row or args.repair:
+        row = args.row or assignments[args.repair].get("row")
+        assignments[args.assignment].update(
+            {k: v for k, v in (("row", row), ("repair", args.repair)) if v}
+        )
 
 
 def record(repo, root, manifest, args):
@@ -196,6 +279,17 @@ def record(repo, root, manifest, args):
     )
     bound_packet(root, assignment)
     status = validate_result(repo, data, manifest, assignment)
+    repaired = assignment.get("repair") or data["assignment"]
+    # Fix cap ([goal] repos): a result after the first, or any repair's, is a repair result.
+    is_repair = bool(assignment["results"] or assignment.get("repair"))
+    if is_repair and repairs(manifest, repaired) >= 2 and goal_config(repo):
+        require(
+            text(args.ruling),
+            f"{repaired} has had two repair results: merge it with the residual findings "
+            "filed as one follow-up if the gate is green, else park it; a third repair "
+            "needs --ruling",
+        )
+        assignment.setdefault("repair_rulings", []).append(args.ruling)
     path = f"results/{data['assignment']}-{len(assignment['results']) + 1}.json"
     target = inside(root, path)
     require(
@@ -398,8 +492,11 @@ def parser():
             sub.add_argument("assignment")
             for field in ("item", "branch", "spec"):
                 sub.add_argument(f"--{field}", required=True)
+            sub.add_argument("--row", help="[goal] repos: the red goal row this repo owns")
+            sub.add_argument("--repair", help="the in-flight assignment this one repairs")
         elif name == "record":
             sub.add_argument("--result", required=True)
+            sub.add_argument("--ruling", help="[goal] repos: the ruling behind a third repair")
         elif name == "resolve":
             sub.add_argument("assignment")
             sub.add_argument(

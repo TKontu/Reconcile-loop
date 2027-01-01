@@ -136,8 +136,9 @@ python3 $L cleanup           # dry run; --go acts
 | A planner's `complete --outcome halt` | | Diagnosing round (below) |
 | A planner's `complete --outcome wait --cause C [--until T]` | up to 12 h | Wait until T, then diagnose again |
 | A planner's `complete --outcome continue --wake-on P` | 90 min (`--wake-after`) | Next round when P exists, a ruling arrives, an owed item closes, or time is up; not counted as no-advance |
+| A planner's `complete --outcome wait --cause goal-blocked` (`[goal]` repos) | no limit | Goal wait: next round when a goal row this repo owns changes state or detail, the goal file changes, a ruling arrives or an owed item closes; a success, never a cause or no-advance |
 | The same cause unresolved twice in a row (a planner's halt or wait cause, or the breaker's own `no-advance`/`recycled` when a diagnosing round left the default branch unmoved) | | HALT and notify, naming the cause |
-| Operator `stop` or `stop-after-round` | | HALT |
+| Operator `stop` or `stop-after-round` | | HALT. `stop` and `halt-all` also tell the manager and the live round at once (below) |
 
 **Diagnosing rounds.** A loop that makes no progress is fixed by reconciliation, not by retry or a
 bare halt. When the breaker trips or a planner asks to halt, the next round's prompt starts with a
@@ -214,6 +215,28 @@ supervisor refuses to adopt a planner agent whose working directory is another c
 created with `--workspace "$HERDR_WORKSPACE_ID"` (the supervisor's own workspace), never the
 focused one, and `run` refuses without that variable. `ROUND_SUPERVISOR_ROOT` points the supervisor at another checkout.
 
+## Goal rows (optional)
+
+A repo that serves a shared, executable goal (rows with one owner repository and one check each)
+opts in with a `[goal]` section in `.agent/config.toml`: `repo`, its owner id in the rows, and
+`status`, a JSON file of rows (`{"rows": {id: {"state", "owner", "detail"}}}`, path relative to
+the repo or absolute), or `command`, an argv that prints that JSON (it runs at every poll of a
+goal wait, so it must be quick and read-only). Optional `file` names the goal definition. Then:
+
+- The round prompt's third lane choice, "other ready backlog items", becomes "a red goal row this
+  repo owns, or a repair of an in-flight assignment", and lists the red rows. `round.py assign`
+  needs `--row ID` (refused unless the row is red and owned by `repo`) or `--repair ASSIGNMENT` (an
+  assignment of this round that is not merged or cancelled).
+- With neither, the round ends `complete --outcome wait --cause goal-blocked`: no new session
+  starts until one of this repo's rows changes state or detail, the goal file changes, a ruling
+  arrives or an owed item closes. It counts as success, not as no progress.
+- Fix cap: `round.py record` refuses a third repair result for an assignment (every result after
+  its first, plus its repair assignments' results) unless `--ruling REF` names the ruling.
+- `note --kind open` also needs `--class epistemic|critical|goal`; anything else is decided as
+  recommended and recorded with `--kind decision`.
+
+Without `[goal]` none of this applies.
+
 ## Running unattended
 
 The watchdog never approves a dialog, so every action a round needs must already be allowed.
@@ -227,7 +250,13 @@ Check each item before a long `up`:
 2. **Allow rules.** Add the commands rounds and lanes run to your local agent settings yourself;
    [`templates/settings.local.example.json`](../templates/settings.local.example.json) is an
    example to merge into `.claude/settings.local.json`. Agents cannot add permission rules for
-   themselves, and must not be asked to. `herdr pane run:*` is broad: it types any command into
+   themselves, and must not be asked to. The installer's Claude component adds to the tracked
+   `.claude/settings.json` the rules for actions the pack already delegates, so they never reach
+   the operator as questions: `python3 scripts/merge_guard.py` and `git push [-u] origin` to the
+   loop's own `task/`, `reconcile/` and `records/` branches, with force pushes and raw
+   `gh pr merge` denied. A rule you delete stays deleted (`.agent/pack.lock` remembers it), and the
+   change is yours to merge, since the guard leaves `.claude/*` to you. agy and Codex sessions start
+   approval-free (`UNATTENDED`) and have no per-project allow list here to write. `herdr pane run:*` is broad: it types any command into
    any pane, so allow it only where that is acceptable, or narrow it.
 3. **Harnesses.** List the executor harnesses you have in `[supervisor] lane_harnesses`, each
    with a non-interactive launch template, so a usage limit on one moves lanes to the next.
@@ -398,4 +427,7 @@ killed and restarted supervisor adopts the round; then two real rounds and `stop
 A stop leaves `HALT`; run `clear-halt` before the next `up`. To pause every project at once,
 `python3 scripts/round_supervisor.py halt-all` does `stop` in each live supervisor under `--root`
 (default: the directory holding this checkout); `--after-round` lets current rounds finish. Each
-then needs its own `clear-halt`.
+then needs its own `clear-halt`. An operator halt means halt: `stop` and `halt-all` prompt each
+loop's manager ("operator halt: do not clear it, do not restart, start lanes or merge") and, unless
+`--after-round`, tell the round in progress to stop after its current command. Only the operator
+clears an operator halt.

@@ -38,6 +38,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import select
@@ -78,6 +79,7 @@ def _load(name: str) -> Any:
 
 loop_models = _load("loop_models")
 _LANES = _load("lanes")
+ledger = _load("round")  # round.py: the [goal] status reader shared with `round.py assign`
 LIMIT_RE = _LANES.LIMIT_RE  # one wording list for the planner's screen and lane logs
 short_slug = _LANES.short_slug  # one naming rule for planner, loop and lane tabs (Herdr's 32 chars)
 HERDR_NAME_MAX, SLUG_MAX = _LANES.HERDR_NAME_MAX, _LANES.SLUG_MAX
@@ -111,14 +113,14 @@ def is_manager(agent: dict[str, Any], config: dict[str, Any], names: dict[str, s
     return agent.get("name") in wanted or bool(owner and agent.get("pane_id") == owner)
 
 
-def manager_dir() -> Path:
-    return ROOT / ".agent-runs" / "loop-manager"
+def manager_dir(root: Path | None = None) -> Path:
+    return (root or ROOT) / ".agent-runs" / "loop-manager"
 
 
-def manager_owner() -> dict[str, Any]:
+def manager_owner(root: Path | None = None) -> dict[str, Any]:
     """owner.json: the pane that manages this loop, and the panes it replaced."""
     try:
-        data = json.loads((manager_dir() / "owner.json").read_text())
+        data = json.loads((manager_dir(root) / "owner.json").read_text())
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -263,6 +265,23 @@ decisions in HANDOFF.md.
   supervisor then runs a diagnosing round first. Then end your turn; a new session takes the next
   round.
 """
+BACKLOG_STEP = "3. other ready backlog items."
+GOAL_STEP = "3. a red goal row this repo owns, or a repair of an in-flight assignment (below)."
+GOAL_CAUSE = "goal-blocked"
+OPEN_CLASSES = ("epistemic", "critical", "goal")
+GOAL_RULES = """- Goal rows ([goal] in .agent/config.toml): this repo is {repo}; its red rows now: {red}.
+  Assign only a red row it owns (python3 scripts/round.py assign ... --row <ID>) or a repair of an
+  in-flight assignment (--repair <ASSIGNMENT>); round.py refuses anything else. With neither, run
+  no lanes and end with python3 {script} complete --outcome wait --cause goal-blocked --reason
+  "<why>": no session starts until one of this repo's rows changes, the goal file changes or a
+  ruling arrives. A goal wait is a success; never ask the operator "what next?".
+- Fix cap: at most two repair results per assignment; round.py record refuses a third without
+  --ruling. Fix only blocking findings (review-round); after two repairs merge with the residuals
+  filed as one follow-up if the gate is green, else park it.
+- note --kind open also needs --class epistemic|critical|goal (critical: irreversible, legal,
+  spending, credentials, or only the operator can do it). Decide anything else as recommended
+  and record it with --kind decision. Notices are news (result, issue), never open.
+"""
 DIAGNOSE_PROMPT = """DIAGNOSING ROUND. The supervisor stopped normal planning because: {reason}.
 Do not retry the same plan. This round's job is to find out why the loop made no progress and to
 fix that cause:
@@ -315,6 +334,34 @@ def settle_planner_model(planner: str, model: str) -> str:
             ):
                 news("issue", text, "models")
         sys.exit(f"refusing: {exc}")
+
+
+def goal_rules(text: str, config: dict[str, Any]) -> str:
+    """The round prompt for a repo with a [goal]: its lane order and rules; unchanged without."""
+    goal = config.get("goal")
+    if not goal:
+        return text
+    try:
+        rows = ledger.goal_rows(ledger.goal_section(config), ROOT)
+        red = [k for k, r in rows.items() if r.get("owner") == goal["repo"] and r.get("state") == "red"]
+        seen = ", ".join(sorted(red)) or "none"
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        seen = f"unknown, the status cannot be read ({exc})"[:200]
+    rules = GOAL_RULES.format(repo=goal.get("repo"), red=seen, script=entry(SCRIPT))
+    return text.replace(BACKLOG_STEP, GOAL_STEP) + rules
+
+
+def goal_signature(config: dict[str, Any] | None = None) -> str:
+    """What a goal wait watches: state and detail of this repo's rows, and the goal file."""
+    config = CONFIG if config is None else config
+    goal = ledger.goal_section(config)
+    if goal is None:
+        raise ValueError("no [goal] section in .agent/config.toml")
+    rows = ledger.goal_rows(goal, ROOT)
+    mine = {k: [r.get("state"), r.get("detail")] for k, r in rows.items() if r.get("owner") == goal["repo"]}
+    file = ROOT / Path(str(goal.get("file") or "")).expanduser() if goal.get("file") else None
+    digest = hashlib.sha256(file.read_bytes()).hexdigest() if file and file.is_file() else ""
+    return hashlib.sha256(json.dumps([mine, digest], sort_keys=True).encode()).hexdigest()
 
 
 def harness_rules(config: dict[str, Any], unavailable: Sequence[str] = ()) -> str:
@@ -404,6 +451,14 @@ PROGRESS_NUDGE = (
 DENIED_NUDGE = (
     "Supervisor: the approval dialog went unanswered, so that action was refused. Do it another "
     "way, or park it in HANDOFF.md as owed to the operator, and continue the round."
+)
+OPERATOR_HALT = (
+    "operator halt: do not clear it, do not restart, start lanes or merge; only the operator "
+    "clears it"
+)
+PLANNER_HALT = (
+    "Supervisor: operator halt. Stop after your current command: start no lanes, merge and push "
+    "nothing. Note in HANDOFF.md where you stopped, then end your turn."
 )
 LIMIT_RESUME = (
     "Supervisor: the usage limit that stopped this session should have reset. Continue round "
@@ -508,6 +563,8 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
         cause = str(o.sentinel.get("cause") or "unspecified")  # stable, so repeats count
         if outcome == "halt":  # diagnosed first; only an unresolved repeat really halts
             return Action("halt_requested", f"round asked to halt: {reason}", cause=cause)
+        if outcome == "wait" and o.sentinel.get("goal"):  # a goal wait is a success, not a cause
+            return Action("next", "round complete: goal wait")
         if outcome == "wait":
             until = o.sentinel.get("until")
             return Action(
@@ -1038,6 +1095,7 @@ class Supervisor:
         text = self.prompt.format(
             round=round_no, script=entry(SCRIPT), lane_prefix=LANE_PREFIX, lanes=entry("lanes.py")
         )
+        text = goal_rules(text, CONFIG)
         text += harness_rules(CONFIG, [h for h, until in self.limits.items() if until > now])
         if resume:
             text = (
@@ -1217,10 +1275,16 @@ class Supervisor:
             _dump(path, {"labels": sorted(now_dead)})
 
     def halt(self, reason: str) -> None:
+        flags = [STATE / "STOP", STATE / "STOP_AFTER_ROUND"]
+        if reason.startswith("operator stop") and any(
+            f.is_file() and f.read_text().strip() == "manager" for f in flags
+        ):  # the manager's own stop, for a restart: not an operator halt
+            reason = reason.replace("operator", "manager", 1)
         _dump(STATE / "HALT", {"reason": reason, "round": self.t.round, "at": time.time()})
         log(f"HALT: {reason}")
         news("halt", reason)
-        tell_manager(f"halted: {reason}", self.herdr.run)
+        operator = f". {OPERATOR_HALT}" if reason.startswith("operator stop") else ""
+        tell_manager(f"halted: {reason}{operator}", self.herdr.run)
         self.herdr.notify(f"Round loop {NAMES['slug']} halted", reason[:200])
 
     def wait_until(self, route: Action) -> bool:
@@ -1287,7 +1351,10 @@ class Supervisor:
         """A restart during a ``--wake-on`` wait keeps waiting instead of starting a round."""
         cur = _load(STATE / "current.json") or {}
         sentinel = read_sentinel(cur["round"]) if "round" in cur else None
-        if not sentinel or not sentinel.get("wake_on") or sentinel.get("outcome") != "continue":
+        if not sentinel:
+            return False
+        goal_wait = bool(sentinel.get("goal")) and sentinel.get("outcome") == "wait"
+        if not goal_wait and (not sentinel.get("wake_on") or sentinel.get("outcome") != "continue"):
             return False
         wait = wait_of(sentinel, now)
         if now >= wait["until"]:
@@ -1295,7 +1362,7 @@ class Supervisor:
         self.t = Tracker(round=cur["round"], started=cur.get("started", now), last_progress=now,
                          main_at_start=cur.get("main_at_start", ""))  # fmt: skip
         self.wait = wait
-        log(f"resumed the wait after round {cur['round']} on {wait['path']}")
+        log(f"resumed the wait after round {cur['round']} on {wait['path'] or 'the goal rows'}")
         return True
 
     def step(self) -> bool:
@@ -1365,7 +1432,8 @@ class Supervisor:
             if action.kind == "recycle":
                 news("watchdog", f"Replaced the planner session: {action.reason}")
             sentinel = read_sentinel(self.t.round) if action.kind != "recycle" else None
-            wake = wait_of(sentinel, now) if sentinel and sentinel.get("wake_on") else None
+            waits = sentinel and (sentinel.get("wake_on") or sentinel.get("goal"))
+            wake = wait_of(sentinel, now) if waits else None
             self.end_session()
             self.audit_models(now)
             self.release_lanes(now)
@@ -1391,7 +1459,7 @@ class Supervisor:
                 return False
             if route.kind == "next" and wake:
                 self.wait = wake
-                log(f"round {self.t.round}: waiting on {wake['path']}, a ruling, or the deadline")
+                log(f"round {self.t.round}: waiting on {wake['path'] or 'the goal rows'}, a ruling, or the deadline")
                 return True
             time.sleep(self.cfg.gap_s)
             self.begin_round(self.t.round + 1)
@@ -1495,13 +1563,14 @@ def print_new_rulings() -> None:
         _dump(STATE / "ruling_ack.json", {"at": max(_at(e) or 0.0 for e in fresh)})
 
 
-def note(kind: str | None, text: str, ref: str, close: str, default: str = "") -> int:
+def note(kind: str | None, text: str, ref: str, close: str, default: str = "", cls: str = "") -> int:
     """The dashboard channel; refuses anything that is not a TL;DR.
 
     ``ruling`` is the operator's or loop manager's kind: it reaches the planner through the next
     ``note`` call of any other kind, which prints every ruling the planner has not seen, and it
     wakes a round waiting with ``--wake-on``. An ``open`` needs the default the loop acts on if
-    nobody answers, and is refused on a ref that already has a ruling.
+    nobody answers, and is refused on a ref that already has a ruling. In a repo with a [goal] it
+    also needs a class (``OPEN_CLASSES``): anything else is decided and recorded as a decision.
     """
     if close:
         news("closed", "", close)
@@ -1528,7 +1597,17 @@ def note(kind: str | None, text: str, ref: str, close: str, default: str = "") -
         if any(e.get("kind") == "ruling" and e.get("ref") == ref for e in read_news()):
             print(f"{ref} already has a ruling; act on it instead of asking", file=sys.stderr)
             return 2
+        if (cls or CONFIG.get("goal")) and cls not in OPEN_CLASSES:
+            print(
+                "--kind open needs --class epistemic|critical|goal (critical: irreversible, legal, "
+                "spending, credentials, or only the operator can do it). Otherwise decide as "
+                "recommended and record it: note --kind decision",
+                file=sys.stderr,
+            )
+            return 2
         extra["default"] = default
+        if cls:
+            extra["class"] = cls
     news(kind, text, ref, **extra)
     if kind == "open":
         tell_manager(f"open item [{ref}] for the operator: {text} (default: {default})")
@@ -1585,6 +1664,9 @@ def wait_of(sentinel: dict[str, Any], now: float) -> dict[str, Any]:
     except (TypeError, ValueError):
         until = now
     since = _at(sentinel)
+    if sentinel.get("goal"):  # a goal wait has no path and no time limit
+        return {"path": "", "goal": sentinel["goal"], "until": math.inf,
+                "since": now if since is None else since}  # fmt: skip
     return {
         "path": str(sentinel["wake_on"]),
         "until": until,
@@ -1596,19 +1678,27 @@ def wake_reason(wait: dict[str, Any], now: float, *, timed: bool = True) -> str:
     """Why a waiting loop starts its next round now, or "" to keep waiting.
 
     The wake path appeared, a ruling the planner has not seen arrived, an owed item was closed
-    after the wait began, or (``timed``) the wait's time limit passed.
+    after the wait began, or (``timed``) the wait's time limit passed. A goal wait ends when this
+    repo's goal rows or the goal file change.
     """
-    path = Path(wait["path"])
-    path = path if path.is_absolute() else ROOT / path
     if timed and now >= wait["until"]:
         return "the wait timed out"
-    if path.exists():
-        return f"{path} exists"
+    if wait["path"]:
+        path = Path(wait["path"])
+        path = path if path.is_absolute() else ROOT / path
+        if path.exists():
+            return f"{path} exists"
     events = read_news()
     if any(e.get("kind") == "ruling" and _newer(e, ruling_ack()) for e in events):
         return "an unseen ruling"
     if any(e.get("kind") == "closed" and _newer(e, wait["since"]) for e in events):
         return "an owed item was closed"
+    if wait.get("goal"):
+        try:
+            if goal_signature() != wait["goal"]:
+                return "the goal rows or the goal file changed"
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            log(f"goal status unreadable during a goal wait: {exc}")
     return ""
 
 
@@ -1630,15 +1720,31 @@ def _held(lock: Path) -> bool:
     return False
 
 
-def halt_all(root: Path, after_round: bool = False) -> int:
+def names_of(repo: Path) -> dict[str, str]:
+    """Another checkout's Herdr names (``halt-all``)."""
+    return repo_names(repo, loop_models.load_config(repo, for_controls=True))
+
+
+def tell_halt(repo: Path, run: Run | None = None, *, after_round: bool = False) -> None:
+    """An operator halt reaches the loop's manager and, unless it waits for the round to end, the
+    round in progress: an agent would otherwise carry on merging and restarting (2027-01-01)."""
+    run = run or Herdr().run
+    tell_manager(OPERATOR_HALT + (" (after the current round)" if after_round else ""), run, root=repo)
+    if not after_round:  # Herdr refuses when no planner is live: then nobody needs telling
+        run(["herdr", "agent", "prompt", names_of(repo)["agent"], PLANNER_HALT], 30)
+
+
+def halt_all(root: Path, after_round: bool = False, run: Run | None = None) -> int:
     """The fleet switch: `stop` (or `stop-after-round`) in every live supervisor under root/*.
-    Each halts itself as on its own `stop` and leaves HALT, so none restarts before `clear-halt`."""
+    Each halts itself as on its own `stop` and leaves HALT, so none restarts before `clear-halt`;
+    each loop's manager and round in progress are told at once (:func:`tell_halt`)."""
     flag = "STOP_AFTER_ROUND" if after_round else "STOP"
     states = sorted(lock.parent for lock in root.glob("*/.agent-runs/supervisor/lock"))
     live = [state for state in states if _held(state / "lock")]
     for state in live:
-        (state / flag).touch()
+        (state / flag).write_text("")  # an operator halt, even over a manager's earlier stop
         print(f"{state.parents[1]}: {flag}")
+        tell_halt(state.parents[1], run, after_round=after_round)
     when = " after their round" if after_round else ""
     print(f"{len(live)} of {len(states)} supervisors under {root} told to stop{when}")
     return 0
@@ -1880,6 +1986,12 @@ def complete(
     if wake_on and outcome == "halt":
         print("--wake-on applies to --outcome continue or wait", file=sys.stderr)
         return 2
+    if cause == GOAL_CAUSE and (outcome != "wait" or wake_on or until):
+        print(f"--cause {GOAL_CAUSE} is --outcome wait, without --until or --wake-on", file=sys.stderr)
+        return 2
+    if cause == GOAL_CAUSE and not CONFIG.get("goal"):
+        print(f"--cause {GOAL_CAUSE} needs a [goal] section in .agent/config.toml", file=sys.stderr)
+        return 2
     try:
         wait_s = parse_duration(wake_after or WAKE_AFTER_DEFAULT)
     except ValueError as exc:
@@ -1914,6 +2026,12 @@ def complete(
         )
         return 1
     payload = {"round": cur["round"], "outcome": outcome, "reason": reason, "at": time.time()}
+    if cause == GOAL_CAUSE:  # the next round starts when this changes (wake_reason)
+        try:
+            payload["goal"] = goal_signature()
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            print(f"cannot read the goal status ({exc}); wait on another cause", file=sys.stderr)
+            return 1
     if wake_on:
         payload["wake_on"] = wake_on
         payload["wake_until"] = payload["at"] + wait_s
@@ -1978,7 +2096,7 @@ def dry_run(cfg: Config, planner: str = "", model: str = "") -> int:
     first = ROUND_PROMPT.format(
         round=1, script=entry(SCRIPT), lane_prefix=LANE_PREFIX, lanes=entry("lanes.py")
     )
-    first += harness_rules(CONFIG)
+    first = goal_rules(first, CONFIG) + harness_rules(CONFIG)
     print("first prompt:\n" + first)
     return 0
 
@@ -2048,17 +2166,19 @@ def manager_take(herdr: Herdr | None = None, old_pane: str = "", now: float | No
     return status()
 
 
-def tell_manager(event: str, run: Run = _run) -> bool:
+def tell_manager(event: str, run: Run = _run, root: Path | None = None) -> bool:
     """Prompt the loop manager's pane about a loop event, so the manager needs no timed check.
 
     Sent on round completion, pack updates, halts, ``open`` items and a ``run`` exiting without a halt.
-    Herdr queues the prompt while the manager is busy; a failure is only logged.
+    Herdr queues the prompt while the manager is busy; a failure is only logged. ``root``: another
+    repo's loop (``halt-all``).
     """
-    pane = manager_owner().get("pane")
+    pane = manager_owner(root).get("pane")
     if not pane or pane == _my_pane():
         return False
+    slug = (NAMES if root is None else names_of(root))["slug"]
     text = (
-        f"Loop {NAMES['slug']}: {event}"[:400]
+        f"Loop {slug}: {event}"[:400]
         + ". Handle it per the Standing watch in .agent/commands/loop-manager.md; set no timer."
     )
     rc, out = run(["herdr", "agent", "prompt", pane, text], 30)
@@ -2148,6 +2268,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     note_p.add_argument("--ref", default="")
     note_p.add_argument("--close", default="")
     note_p.add_argument("--default", default="", help="open: what the loop does if unanswered")
+    note_p.add_argument("--class", dest="cls", default="", choices=("", *OPEN_CLASSES),
+                        help="open: why only the operator can answer; required with a [goal]")
     mgr_p = sub.add_parser("manager", help="loop-manager takeover: take, check, release")
     mgr_p.add_argument("action", choices=("take", "check", "release"))
     mgr_p.add_argument("--from", dest="old_pane", default="", help="take: the previous manager's pane")
@@ -2169,7 +2291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(why, file=sys.stderr)
         return 3
     if args.cmd == "note":
-        return note(args.kind, args.text, args.ref, args.close, args.default)
+        return note(args.kind, args.text, args.ref, args.close, args.default, args.cls)
     if args.cmd == "watch":
         return watch()
     if args.cmd == "halt-all":
@@ -2221,7 +2343,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         for name in ("HALT", "STOP", "STOP_AFTER_ROUND", "deadline.json"):
             (STATE / name).unlink(missing_ok=True)
         return 0
-    (STATE / {"stop": "STOP", "stop-after-round": "STOP_AFTER_ROUND"}[args.cmd]).touch()
+    # The manager's own stop (a restart) is marked as such; any other stop is an operator halt.
+    by_manager = bool(_my_pane()) and manager_owner().get("pane") == _my_pane()
+    flag = STATE / {"stop": "STOP", "stop-after-round": "STOP_AFTER_ROUND"}[args.cmd]
+    flag.write_text("manager\n" if by_manager else "")
+    if args.cmd == "stop" and not by_manager:
+        tell_halt(ROOT)
     return 0
 
 

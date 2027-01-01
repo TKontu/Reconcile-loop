@@ -773,6 +773,85 @@ class RoundTests(unittest.TestCase):
         )
         self.assertIn("--head", rejected.stderr)
 
+    def goal(self, rows=None):
+        """A repo with a [goal]: owner id "me", status rows in an ignored file."""
+        (self.repo / ".agent").mkdir(exist_ok=True)
+        (self.repo / ".agent/config.toml").write_text(
+            '[goal]\nrepo = "me"\nstatus = ".agent-runs/status.json"\n'
+        )
+        self.git("add", ".agent/config.toml")
+        self.git("commit", "-qm", "goal")
+        self.base = self.git("rev-parse", "HEAD")
+        rows = rows or {
+            "r1": {"state": "red", "owner": "me"},
+            "r2": {"state": "green", "owner": "me"},
+            "r3": {"state": "red", "owner": "other"},
+        }
+        (self.repo / ".agent-runs/status.json").write_text(json.dumps({"rows": rows}))
+        self.cli("init", "R1", "--base", "main")
+
+    def assign(self, name, *extra, ok=True):
+        return self.cli(
+            "assign", "R1", name, "--item", f"TASK-{name}", "--branch", f"task/{name}",
+            "--spec", str(self.spec), *extra, ok=ok,
+        )  # fmt: skip
+
+    def record(self, name, *extra, ok=True):
+        packet = self.manifest()["assignments"][name]["packet_sha256"]
+        result = self.submit(assignment=name, packet_sha256=packet)
+        return self.cli("record", "R1", "--result", str(result), *extra, ok=ok)
+
+    def test_goal_repo_assigns_only_its_red_rows_or_repairs(self):
+        self.goal()
+        refused = self.assign("A1", ok=False)
+        self.assertIn("goal wait", refused.stderr)
+        for row, why in (("r2", "not red"), ("r3", "owned by other"), ("r9", "not in")):
+            self.assertIn(why, self.assign("A1", "--row", row, ok=False).stderr)
+        self.assign("A1", "--row", "r1")
+        self.assertEqual(self.manifest()["assignments"]["A1"]["row"], "r1")
+        self.assign("A2", "--repair", "ZZ", ok=False)
+        self.assign("A2", "--row", "r1", "--repair", "A1", ok=False)
+        self.assign("A2", "--repair", "A1")
+        repair = self.manifest()["assignments"]["A2"]
+        self.assertEqual((repair["repair"], repair["row"]), ("A1", "r1"))
+
+    def test_goal_rows_may_come_from_a_status_command(self):
+        (self.repo / ".agent").mkdir()
+        rows = json.dumps([{"id": "r1", "state": "red", "owner": "me"}])
+        command = json.dumps([sys.executable, "-c", f"print({rows!r})"])
+        (self.repo / ".agent/config.toml").write_text(f'[goal]\nrepo = "me"\ncommand = {command}\n')
+        self.git("add", ".agent/config.toml")
+        self.git("commit", "-qm", "goal")
+        self.cli("init", "R1", "--base", "main")
+        self.assign("A1", "--row", "r1")
+
+    def test_without_a_goal_assign_is_unchanged_and_row_is_refused(self):
+        self.start()
+        self.assertIn("[goal]", self.assign("A2", "--row", "r1", ok=False).stderr)
+        for _ in range(4):  # no fix cap either
+            self.record("A1")
+
+    def test_goal_fix_cap_refuses_a_third_repair_without_a_ruling(self):
+        self.goal()
+        self.assign("A1", "--row", "r1")
+        for _ in range(3):  # the first result, then two repairs
+            self.record("A1")
+        refused = self.record("A1", ok=False)
+        self.assertIn("two repair results", refused.stderr)
+        self.assertEqual(len(self.manifest()["assignments"]["A1"]["results"]), 3)
+        self.record("A1", "--ruling", "decisions/0058")
+        self.assertEqual(self.manifest()["assignments"]["A1"]["repair_rulings"], ["decisions/0058"])
+
+    def test_goal_fix_cap_counts_results_of_repair_assignments(self):
+        self.goal()
+        self.assign("A1", "--row", "r1")
+        self.record("A1")
+        self.assign("A2", "--repair", "A1")
+        self.record("A2")
+        self.record("A1")
+        self.assign("A3", "--repair", "A1")
+        self.assertIn("two repair results", self.record("A3", ok=False).stderr)
+
     def test_unsafe_round_id_and_dirty_base_are_rejected(self):
         self.cli("init", "../outside", "--base", "main", ok=False)
         (self.repo / "README.md").write_text("dirty\n")

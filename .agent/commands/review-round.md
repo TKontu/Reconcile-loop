@@ -22,6 +22,12 @@ allow list. Claude and Codex take their usual print and unattended flags (Codex:
 start or is refused, review on the builder's family and say so in the dashboard
 (`note --kind issue --text "cross-model review fell back: <why>" --ref <PR>`).
 
+Classify each finding. Blocking: it breaks the acceptance, a contract or the clean-room rules, or
+it reproduces inside the assignment's declared operating envelope. Everything else is residual.
+Only blocking findings are fixed. At most two repair rounds per PR or assignment (in a `[goal]`
+repo `round.py record` refuses a third repair result without `--ruling`): after two, merge with the
+residuals filed as one follow-up item if the gate is green, else park it.
+
 Return ready, needs-fix or blocked, with a head-bound review reference. For repairs, send a bounded
 request without silently changing the assignment. A new result invalidates the old review. Skipped
 or unavailable required checks cannot count as passes. Do not merge during review.

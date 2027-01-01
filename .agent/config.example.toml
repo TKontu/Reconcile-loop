@@ -29,6 +29,13 @@ operator_paths = []   # extra locked paths; .agent/config.toml, .claude/* and th
 # allow_pending = false                   # true: queued or running CI checks do not block
 # A failed CI check always refuses; so does an unfinished one unless allow_pending. No CI passes.
 
+# Optional goal rows (see .agent/supervisor.md, Goal rows): selection, goal wait and fix cap.
+# [goal]
+# repo = "my-repo"                           # this repository's owner id in the rows
+# status = "/path/to/suite/status.json"      # {"rows": {id: {state, owner, detail}}}
+# command = ["python3", "suite/check.py", "--json"]   # or an argv printing that JSON
+# file = "/path/to/suite/v1.0.toml"          # optional: a change ends a goal wait
+
 # Optional: only read by scripts/round_supervisor.py (see .agent/supervisor.md).
 # [supervisor]
 # name = "my-repo"          # Herdr name slug; defaults to the checkout's directory name
