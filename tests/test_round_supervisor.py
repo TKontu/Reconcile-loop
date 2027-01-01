@@ -912,6 +912,11 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual((owner["pane"], owner["harness"], owner["session"]), ("w1:p1", "agy", "s-w1:p1"))
         self.assertEqual(self.sent, [])
         self.assertIn("you manage this loop", out)
+        self.assertIn(".agent/models.toml", out)
+        self.assertIn(".agent/commands/loop-manager.md", out)
+        rc, check = self.as_pane("w1:p1", rs.manager_check)
+        self.assertEqual(rc, 0)
+        self.assertIn(".agent/models.toml", check)
 
     def test_a_takeover_tells_the_old_manager_and_fences_it(self):
         self.take("w1:p1", self.herdr(("w1:p1", "claude")))
@@ -1318,6 +1323,35 @@ MODELS = {
 
 
 class RoleModelTests(unittest.TestCase):
+    def test_model_file_changes_planner_and_lanes_but_keeps_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".agent").mkdir()
+            (root / ".agent/config.toml").write_text(
+                '[supervisor]\nplanner = "agy"\nplanner_model = "old"\nname = "stable"\n'
+                'lane_harnesses = ["agy"]\npermission_mode = "plan"\n'
+                '[supervisor.harness_commands]\ncodex = "codex -m {model}"\n'
+                '[supervisor.models.agy]\nplanner = "old"\nincrement = "old"\n'
+            )
+            path = root / ".agent/models.toml"
+            path.write_text(
+                '[supervisor]\nplanner = "codex"\nplanner_effort = "medium"\n'
+                'lane_harnesses = ["codex"]\n[supervisor.models.codex]\n'
+                'planner = "gpt-plan"\nincrement = "gpt-build"\n'
+            )
+            config = rs.project_config(root)
+            sup = self.supervisor(config)
+            self.assertEqual((sup.planner, sup.planner_model, sup.planner_effort),
+                             ("codex", "gpt-plan", "medium"))
+            self.assertIn("codex -m gpt-build", rs.harness_rules(config))
+            self.assertEqual(config["supervisor"]["permission_mode"], "plan")
+            path.write_text("[bad")
+            config = rs.project_config(root)
+            self.assertEqual(config["supervisor"]["name"], "stable")
+            with mock.patch.object(rs, "ROOT", root), mock.patch.object(rs, "CONFIG", config):
+                with self.assertRaisesRegex(rs.loop_models.ModelError, "models.toml"):
+                    rs.model_table()
+
     def supervisor(self, config, extra=(), **kw):
         with mock.patch.object(rs, "CONFIG", config):
             sup = rs.Supervisor(CFG, extra, FakeHerdr([]), **kw)

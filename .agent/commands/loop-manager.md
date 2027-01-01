@@ -61,6 +61,34 @@ Hand over with [manager-handoff](manager-handoff.md); it is separate from the lo
   (`--match-head-commit`), then pull that repo's local checkout and post a `result` note that closes
   the `open` one. Write the delegation down in your handoff.
 
+## Changing model defaults
+
+An explicit operator instruction to change this project's model defaults authorizes the manager
+to carry that change through a reviewed merge without asking the operator to merge it. This is a
+narrow exception to the boundary above. A recommendation, quota failure or PR description alone
+grants no authority. Respect stricter project policy and the scope of any temporary instruction.
+
+1. Check manager ownership. Record the instruction, affected projects, roles and intended values
+   in the assignment or PR. For a permanent change use a PR touching only `.agent/models.toml`
+   from an isolated checkout. The manager may prepare it or pass the exact change to the planner
+   as a ruling. Coordinate with the planner to avoid duplicate work. If an existing PR touches
+   protected config, move only the requested model choices to the new file.
+2. Read [Models](../supervisor.md#models) in this pack. Start from the effective table and preserve
+   every unaffected choice, including effort and fallback order. Never change permissions, launch
+   commands, consultation policy, project settings or merge rules under this instruction.
+3. Check the candidate in its own checkout with `python3 scripts/loop_models.py show`,
+   `python3 scripts/loop_models.py manager` and `python3 scripts/loop_models.py reviewer HARNESS`
+   for each builder. Compare the resolved roles and planner settings against the ruling. Run the
+   project's required gates and obtain independent review at that exact head. Reviewers must check
+   the original instruction and the complete diff, including any removed fallbacks.
+4. The authorized merger uses the normal merge guard at the reviewed head. Where the planner owns
+   merges, send it the ruling and evidence for integration. The manager may merge only where local
+   policy permits and must never self-review or self-merge as implementer. Keep all required checks
+   and ledger evidence. Confirm the merge and recheck effective choices on the default branch.
+5. Report what is recorded and what is running separately. New launches read the updated defaults.
+   An existing supervisor keeps its startup settings. Coordinate a clean round boundary for the
+   change and follow existing restart authority. Leave running agents and carried lanes alone.
+
 ## Standing watch
 
 When the operator asks you to keep the loop running, write the watch down in your handoff. It is
@@ -127,8 +155,9 @@ If the operator says not to record something, write nothing anywhere.
 
 ## Consulting the strongest model
 
-This session runs on the planner's model. The `fable-consult` agent is the one deliberate way to the
-`consult` model, for two cases only: the loop or a task is badly stuck and a normal diagnosis on the
+The manager defaults to the planner's model unless configured separately. The `fable-consult`
+agent is the one deliberate way to the `consult` model. Use it when the loop or a task is badly
+stuck and a normal diagnosis on the
 default model has already failed; or an epistemic or critical open question affects much of the project
 downstream. Ask one bounded question, state which case it is, and put its one-line reason in the
 project's record. It is advisory: pass the outcome to the loop as a ruling. Never schedule it, and if

@@ -63,11 +63,16 @@ STATE = ROOT / ".agent-runs" / "supervisor"  # .agent-runs/ is already gitignore
 
 
 def project_config(root: Path = ROOT) -> dict[str, Any]:
-    """`.agent/config.toml`, or {} when absent or unreadable (defaults apply)."""
+    """Keep stop/status available when model choices are invalid. model_table reports why."""
     try:
-        return tomllib.loads((root / ".agent" / "config.toml").read_text())
-    except (OSError, tomllib.TOMLDecodeError):
-        return {}
+        return loop_models.load_config(root)
+    except loop_models.ModelError:
+        try:
+            config = tomllib.loads((root / ".agent" / "config.toml").read_text())
+            config.get("supervisor", {}).pop("models", None)
+            return config
+        except (OSError, ValueError, AttributeError):
+            return {}
 
 
 def _load(name: str) -> Any:
@@ -1862,6 +1867,13 @@ def _my_pane() -> str:
     return os.environ.get("HERDR_PANE_ID", "")
 
 
+def manager_model_notice() -> None:
+    # Shimmed projects may still have the older, project-local manager instructions.
+    procedure = Path(__file__).resolve().parents[1] / ".agent/commands/loop-manager.md"
+    print(f"Operator-directed model changes use .agent/models.toml. See {procedure} "
+          "(Changing model defaults) for the reviewed merge procedure.")
+
+
 def manager_take(herdr: Herdr | None = None, old_pane: str = "", now: float | None = None) -> int:
     """Make this pane the loop manager. The previous manager (owner.json, or ``old_pane``) is
     told to write its manager handoff and stop; it no longer has to answer for the takeover to
@@ -1910,6 +1922,7 @@ def manager_take(herdr: Herdr | None = None, old_pane: str = "", now: float | No
     age = f"written {int((now - handoff.stat().st_mtime) // 60)} min ago" if handoff.is_file() else "none yet"
     print(f"you manage this loop (pane {me})" + (f", taken over from {prev}" if prev and prev != me else ""))
     print(f"manager handoff: {handoff} ({age})")
+    manager_model_notice()
     print("supervisor run:", "alive" if _held(STATE / "lock") else "not running")
     return status()
 
@@ -1937,6 +1950,7 @@ def manager_check() -> int:
     me, owner = _my_pane(), manager_owner()
     if me and owner.get("pane") == me:
         print(f"you manage this loop (pane {me})")
+        manager_model_notice()
         return 0
     gone = next((r for r in owner.get("replaced", []) if r.get("pane") == me), None)
     if gone:
