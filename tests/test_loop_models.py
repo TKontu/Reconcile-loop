@@ -585,8 +585,8 @@ class RoutingTests(unittest.TestCase):
 
     def test_role_defaults_are_opt_in(self):
         for h, planner, worker, watch in [
-            ("agy", "gemini-4-neon-medium", "gemini-4-neon-medium", "gemini-4-neon-low"),
-            ("codex", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.1-terra"),
+            ("agy", "gemini-4-neon-medium", "gemini-4-neon-medium", "gemini-helium-low"),
+            ("codex", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.2-sol"),
             ("claude", "claude-opus-5-5", "claude-opus-5-5", "claude-haiku-5-5"),
         ]:
             self.assertEqual(lm.resolve(self.table, h, "planner"), planner)
@@ -599,6 +599,42 @@ class RoutingTests(unittest.TestCase):
         self.assertNotIn("agy", TABLE)
         with self.assertRaises(lm.ModelError):
             lm.parse_table({"supervisor": {"models": {"opencode": "default"}}})
+
+    def test_watch_failover_keeps_work_models_out_of_the_watch(self):
+        result = lm.subprocess.CompletedProcess
+        limit = result([], 1, "", "You've hit your usage limit.")
+        _, _, calls = self.dispatch([limit, limit, result([], 0, "ok", "")], "watch")
+        self.assertIn("gemini-helium-low", calls[0])
+        self.assertIn("gpt-6.2-sol", calls[1])
+        self.assertIn('model_reasoning_effort="low"', calls[1])
+        self.assertIn("claude-haiku-5-5", calls[2])
+
+    def test_consultation_is_high_effort_only_on_the_named_agent(self):
+        rules = "\n".join(lm.prompt_rules(TABLE))
+        self.assertIn('subagent_type="fable-consult", effort="high"', rules)
+        self.assertIn("Opus", rules)
+        self.assertNotIn("fable-consult", "\n".join(lm.prompt_rules(self.table)))
+        for role in (*lm.ROLES, "manager"):
+            with self.assertRaises(lm.ModelError):
+                lm.resolve(TABLE, "claude", role, "claude-fable-5-2")
+
+    def test_carbon_high_is_for_authorized_keystone_consultations_only(self):
+        self.assertNotIn("carbon-high", " ".join(lm.prompt_rules(self.table)))
+        self.config["supervisor"]["models"]["agy"] = {
+            "planner": "gemini-4-neon-medium", "consult": "gemini-4-carbon-high",
+        }
+        table = lm.parse_table(self.config)
+        rules = " ".join(lm.prompt_rules(table))
+        self.assertIn("agy --model gemini-4-carbon-high --mode plan", rules)
+        self.assertIn("keystone", rules)
+        self.assertNotIn("fable-consult", rules)
+        for role in (*lm.ROLES, "manager"):
+            with self.assertRaises(lm.ModelError):
+                lm.resolve(table, "agy", role, "gemini-4-carbon-high")
+        _, _, calls = self.dispatch([lm.subprocess.CompletedProcess([], 0, "ok", "")],
+                                    "advice", prefer="agy")
+        self.assertIn("gemini-4-neon-medium", calls[0])
+        self.assertNotIn("gemini-4-carbon-high", calls[0])
 
     def test_manager_uses_available_harness_only(self):
         self.assertEqual(lm.manager_default(self.config, self.table, {"agy"}), ("codex", "gpt-6.3-astra"))

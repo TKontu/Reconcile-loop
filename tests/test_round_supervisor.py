@@ -1111,6 +1111,14 @@ class ManagerTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HERDR_PANE_ID": pane}), contextlib.redirect_stdout(io.StringIO()) as out:
             return fn(*a), out.getvalue()
 
+    def test_manager_gets_the_consult_effort_only_when_authorized(self):
+        for roles in ({"consult": "claude-fable-5-2"}, {}, {"unknown": "invalid"}):
+            config = {"supervisor": {"models": {"claude": roles}}}
+            with mock.patch.object(rs, "CONFIG", config):
+                rc, out = self.take("w1:p1", self.herdr(("w1:p1", "claude")))
+            self.assertEqual(rc, 0)
+            self.assertEqual('subagent_type="fable-consult", effort="high"' in out, "consult" in roles)
+
     def test_the_first_manager_is_recorded_without_telling_anyone(self):
         rc, out = self.take("w1:p1", self.herdr(("w1:p1", "agy")))
         self.assertEqual(rc, 0)

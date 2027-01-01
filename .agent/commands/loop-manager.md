@@ -149,12 +149,17 @@ If the operator says not to record something, write nothing anywhere.
 
 ## Consulting the strongest model
 
-The manager defaults to the planner's model unless configured separately. The `fable-consult`
-agent is the only route to the `consult` model. Use it for a badly stuck task after diagnosis on
+The manager defaults to the planner's model unless configured separately. Check the project's
+authorized models before consulting. Use agy Carbon High only for a keystone design or judgment
+bottleneck. On Codex use Astra at high effort. Keep each consultation advisory and record the
+qualifying reason in one line.
+
+On Claude, the `fable-consult` agent is the only route to Fable. Request Fable at high effort for that call with
+`Agent(subagent_type="fable-consult", effort="high")`. Use it for a badly stuck task after diagnosis on
 the default model failed, or for an epistemic or critical question with broad downstream impact.
 Ask one bounded question, state which case it is, and put its one-line reason in the
 project's record. It is advisory: pass the outcome to the loop as a ruling. Never schedule it, and if
-its limit is out use the default model instead of waiting. A `Models outside the table` issue on the
+its limit is out use authorized Opus immediately. A `Models outside the table` issue on the
 dashboard means a loop session ran on something else: find the launch that did not name its model.
 
 ## Checking the loop's work

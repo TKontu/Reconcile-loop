@@ -264,8 +264,8 @@ claude = "default"
 
 | Harness | Manager and planner | Execution and fixes | Watch | Review |
 |---|---|---|---|---|
-| agy | Neon medium | Neon medium | Neon low | Neon medium |
-| Codex | Astra 6.3 low | Terra 6.1 | Terra 6.1 low | Astra 6.3 |
+| agy | Neon medium | Neon medium | Helium low | Neon medium |
+| Codex | Astra 6.3 low | Terra 6.1 | Sol 6.2 low | Astra 6.3 |
 | Claude | Opus 5.5 | Opus 5.5 | Haiku 5.5 | Opus 5.5 |
 
 `show` prints exact IDs. An explicit planner effort overrides the preferred planner's default.
@@ -284,8 +284,13 @@ replacement to inspect partial work, and writes the actual harness to stderr. Ke
 actions outside retryable tasks. Other failures return directly. Use `run` for explicitly pinned
 commands with native flags. Interactive agent lanes stay with their owner for handoff.
 
-Advice requests high effort on an authorized planner model for one question. The separate
-restrictions on Fable and Carbon still apply. New manager launches skip known planner limits.
+For one deliberate consultation, use only a model authorized for the project. On agy use
+`gemini-4-carbon-high` in plan mode only for keystone design or judgment bottlenecks.
+On Codex use `dispatch advice --prefer codex` for Astra at high effort. On Claude call the named Fable agent
+with `Agent(subagent_type="fable-consult", effort="high")`. Give the qualifying reason and one
+bounded question. Record the reason in one line and use authorized Opus if Fable is at quota.
+Keep Fable out of scheduled work. Ordinary `dispatch advice` uses an authorized planner at
+high effort. New manager launches skip known planner limits.
 A running interactive manager keeps its session and any unsent input.
 
 Specify a planner and at least one lane harness. Give each builder an increment model. The first
@@ -304,7 +309,7 @@ override its planner model. `python3 scripts/loop_models.py manager` prints the 
 | `increment` | executor lanes and fixes |
 | `review` | independent reviews, defaults to increment |
 | `watch` | CI polling, lookups, small chores |
-| `consult` | one deliberate question when the loop is badly stuck or a critical question is open; never a round, a lane, a review or anything scheduled |
+| `consult` | One qualifying advisory question. Never schedule a consultation or use one for a round, lane or review. |
 
 - **At launch.** `round_supervisor.py run`, `up` and `run --dry-run` refuse, before anything starts,
   a config that is missing, unreadable or without this table, and a planner model the table does

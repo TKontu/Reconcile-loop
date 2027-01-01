@@ -46,8 +46,8 @@ HARNESSES = (*INTERACTIVE, "opencode")
 FALLBACKS = ("codex", "claude", "agy")  # OpenCode remains an explicit lane choice
 # Only a harness explicitly set to "default" opts in. Consult models stay in protected config.
 DEFAULTS = {
-    "agy": ("gemini-4-neon-medium", "gemini-4-neon-medium", "gemini-4-neon-low"),
-    "codex": ("gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.1-terra"),
+    "agy": ("gemini-4-neon-medium", "gemini-4-neon-medium", "gemini-helium-low"),
+    "codex": ("gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.2-sol"),
     "claude": ("claude-opus-5-5", "claude-opus-5-5", "claude-haiku-5-5"),
 }
 ROLES = ("planner", "increment", "review", "watch")  # what the loop itself may launch
@@ -491,6 +491,29 @@ def take_model(extra: Sequence[str]) -> tuple[str, tuple[str, ...]]:
     return model, tuple(rest)
 
 
+def consult_rules(table: Table) -> list[str]:
+    """The same per-call instruction reaches managers and planners using shared scripts."""
+    lines = []
+    if "gemini-4-carbon-high" in table.get("agy", {}).get(CONSULT, []):
+        lines += [
+            "- agy consultation only for a keystone design or judgment bottleneck.",
+            '  agy --model gemini-4-carbon-high --mode plan -p "<reason and one advisory question>"',
+        ]
+    if "claude-fable-5-2" in table.get("claude", {}).get(CONSULT, []):
+        lines += [
+            "- Use the fable-consult agent only after failed diagnosis of a badly stuck task",
+            "  or for a critical or epistemic question with broad downstream impact.",
+            '  Call Agent(subagent_type="fable-consult", effort="high") with one bounded question.',
+            "  If Fable is out of quota, use authorized Opus immediately.",
+        ]
+    if lines:
+        lines += [
+            "  Record the qualifying reason in one line. Consultations are advisory only,",
+            "  never scheduled or used for routine planning, implementation, reviews or audits.",
+        ]
+    return lines
+
+
 def prompt_rules(table: Table, python: str = "python3") -> list[str]:
     """Round-prompt lines naming the models lanes and subagents may use; none without a table."""
     if not table:
@@ -503,16 +526,9 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
         "  polling, lookups, small chores.",
         f'  For headless tasks use {python} scripts/loop_models.py dispatch <role> "<task>" in',
         "  the assigned checkout. It retries on quota. Pass --builder <harness> for review.",
-        "  For one higher-effort advisory question use dispatch advice. Never schedule consult models.",
+        "  dispatch advice uses an ordinary planner at high effort. It cannot launch consult models.",
     ]
-    if table.get("claude", {}).get(CONSULT):
-        lines += [
-            "  The fable-consult agent is for one bounded question, never scheduled and never for",
-            "  planning, reviews or audits: only when a normal diagnosis has failed and the loop",
-            "  is badly stuck, or for an epistemic or critical open question that affects much of",
-            "  the project downstream. Record which case and why in one line. If its limit is",
-            "  out, use the default model instead of waiting.",
-        ]
+    lines += consult_rules(table)
     if any(reviewer(table, h)[0] != h for h in table if table[h].get("increment")):
         lines += [
             "  Cross-model review: review each lane's work on another harness than the one that",
