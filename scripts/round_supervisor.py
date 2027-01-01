@@ -42,6 +42,7 @@ import math
 import os
 import re
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -348,6 +349,9 @@ def goal_rules(text: str, config: dict[str, Any]) -> str:
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         seen = f"unknown, the status cannot be read ({exc})"[:200]
     rules = GOAL_RULES.format(repo=goal.get("repo"), red=seen, script=entry(SCRIPT))
+    if goal.get("refresh"):
+        rules += (f"- After merging work for a row, refresh its status: {shlex.join(map(str, goal['refresh']))}"
+                  " (the row stays red until this check passes).\n")
     return text.replace(BACKLOG_STEP, GOAL_STEP) + rules
 
 

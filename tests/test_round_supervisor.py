@@ -1901,6 +1901,9 @@ class GoalTests(unittest.TestCase):
         self.assertIn("its red rows now: r1.", goal)
         self.assertIn("--cause goal-blocked", goal)
         self.assertIn("--class epistemic|critical|goal", goal)
+        self.assertNotIn("refresh its status", goal)
+        refreshed = rs.goal_rules(prompt, {"goal": {**self.goal["goal"], "refresh": ["check", "--owner", "me"]}})
+        self.assertIn("refresh its status: check --owner me", refreshed)
         self.status.unlink()
         self.assertIn("cannot be read", rs.goal_rules(prompt, self.goal))
 
