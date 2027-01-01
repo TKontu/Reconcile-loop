@@ -35,6 +35,7 @@ operator_paths = []   # extra locked paths; .agent/config.toml, .claude/* and th
 # status = "/path/to/suite/status.json"      # {"rows": {id: {state, owner, detail}}}
 # command = ["python3", "suite/check.py", "--json"]   # or an argv printing that JSON
 # file = "/path/to/suite/v1.0.toml"          # optional: a change ends a goal wait
+# refresh = ["python3", "/path/to/suite/check.py", "--owner", "my-repo", "--run"]  # optional: run after a merge for a row
 
 # Optional: only read by scripts/round_supervisor.py (see .agent/supervisor.md).
 # [supervisor]
