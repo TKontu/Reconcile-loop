@@ -351,13 +351,13 @@ def goal_rules(text: str, config: dict[str, Any]) -> str:
     return text.replace(BACKLOG_STEP, GOAL_STEP) + rules
 
 
-def goal_signature(config: dict[str, Any] | None = None) -> str:
+def goal_signature(config: dict[str, Any] | None = None, rows: dict[str, Any] | None = None) -> str:
     """What a goal wait watches: state and detail of this repo's rows, and the goal file."""
     config = CONFIG if config is None else config
     goal = ledger.goal_section(config)
     if goal is None:
         raise ValueError("no [goal] section in .agent/config.toml")
-    rows = ledger.goal_rows(goal, ROOT)
+    rows = ledger.goal_rows(goal, ROOT) if rows is None else rows
     mine = {k: [r.get("state"), r.get("detail")] for k, r in rows.items() if r.get("owner") == goal["repo"]}
     file = ROOT / Path(str(goal.get("file") or "")).expanduser() if goal.get("file") else None
     digest = hashlib.sha256(file.read_bytes()).hexdigest() if file and file.is_file() else ""
@@ -2040,7 +2040,7 @@ def complete(
             goal = CONFIG["goal"]
             rows = ledger.goal_rows(ledger.goal_section(CONFIG), ROOT)
             red = sorted(k for k, r in rows.items() if r.get("owner") == goal["repo"] and r.get("state") == "red")
-            payload["goal"] = goal_signature()
+            payload["goal"] = goal_signature(rows=rows)  # the same sample the red check saw
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             print(f"cannot read the goal status ({exc}); wait on another cause", file=sys.stderr)
             return 1
