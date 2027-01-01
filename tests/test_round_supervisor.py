@@ -916,7 +916,7 @@ class ManagerTests(unittest.TestCase):
         self.assertIn(".agent/commands/loop-manager.md", out)
         rc, check = self.as_pane("w1:p1", rs.manager_check)
         self.assertEqual(rc, 0)
-        self.assertIn(".agent/models.toml", check)
+        self.assertEqual(check.strip(), "you manage this loop (pane w1:p1)")
 
     def test_a_takeover_tells_the_old_manager_and_fences_it(self):
         self.take("w1:p1", self.herdr(("w1:p1", "claude")))
@@ -1351,6 +1351,8 @@ class RoleModelTests(unittest.TestCase):
             with mock.patch.object(rs, "ROOT", root), mock.patch.object(rs, "CONFIG", config):
                 with self.assertRaisesRegex(rs.loop_models.ModelError, "models.toml"):
                     rs.model_table()
+            (root / ".agent/config.toml").write_text('[project]\ndefault_branch = "trunk"\n')
+            self.assertEqual(rs.project_config(root)["project"]["default_branch"], "trunk")
 
     def supervisor(self, config, extra=(), **kw):
         with mock.patch.object(rs, "CONFIG", config):

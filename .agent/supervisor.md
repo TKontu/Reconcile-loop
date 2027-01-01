@@ -233,15 +233,11 @@ Check each item before a long `up`:
 
 ## Models
 
-A CLI started without a model takes the user's own default, whatever it is that day. The loop
-therefore names a model at every launch. The role table comes from `.agent/config.toml`
-until a project adds a tracked `.agent/models.toml`. That file replaces the complete set of
-active harnesses, role lists, planner selection (including any old `planner_model` pin), planner
-effort and lane order. Preserve existing choices outside the request. Removing the file restores
-the original defaults. The [manager procedure](commands/loop-manager.md#changing-model-defaults)
-covers operator-directed changes and review.
-
-For example, a Codex-only project could use this file with its approved model IDs.
+Every launch names a model. By default the table lives in `.agent/config.toml`. For
+[operator-directed changes](commands/loop-manager.md#changing-model-defaults), a tracked
+`.agent/models.toml` replaces the active harnesses, role lists, planner (including any
+`planner_model` pin), effort and lane order. Removing it restores the original defaults.
+Here is a Codex-only example.
 
 ```toml
 [supervisor]
@@ -256,18 +252,14 @@ review = "gpt-6.3-astra"
 watch = "gpt-6.1-terra"
 ```
 
-Give a planner and a nonempty list of lane harnesses, with a planner model and an increment
-model for each builder. Keep Claude, agy or Codex for interactive roles. OpenCode supports lanes
-with IDs such as `provider/model#variant`. The first ID in a role list is its default. Include only active harnesses
-so review stays on the intended ones. Only model selections belong here. Consultation settings
-for retained harnesses, permissions and launcher commands stay in the protected project config.
-Invalid choices block launches. No model file is needed for existing projects.
+Specify a planner and at least one lane harness. Give each builder an increment model. The first
+ID in each list is the default. Claude, agy and Codex support interactive roles. OpenCode supports
+lanes (`provider/model#variant`). Consultation settings, permissions and launch commands stay in
+the protected config. Invalid model files block launches.
 
-`python3 scripts/loop_models.py manager` prints the manager harness and model. To choose another
-harness set `manager` under `[supervisor]`. To choose its own model set `manager` under that
-harness's model table. Otherwise it uses the selected harness's planner model. Start a new
-interactive session with `python3 scripts/loop_models.py manager --launch` and invoke the
-loop-manager helper there. A manually opened CLI keeps its own settings.
+Set `manager` under `[supervisor]` to select its harness and under that harness's model table to
+override its planner model. `python3 scripts/loop_models.py manager` prints the choice. Add
+`--launch` to open a pinned interactive session, then invoke the loop-manager helper there.
 
 | Role | Used for |
 |---|---|

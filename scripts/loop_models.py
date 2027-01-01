@@ -39,7 +39,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(os.environ.get("ROUND_SUPERVISOR_ROOT", Path(__file__).resolve().parents[1]))
-HARNESSES = ("claude", "codex", "agy", "opencode")
+INTERACTIVE = ("claude", "codex", "agy")
+HARNESSES = (*INTERACTIVE, "opencode")
 ROLES = ("planner", "increment", "review", "watch")  # what the loop itself may launch
 CONSULT = "consult"
 CONSULT_AGENT = "fable-consult"
@@ -92,10 +93,8 @@ def manager_default(config: dict[str, Any], table: Table) -> tuple[str, str]:
     sup = config.get("supervisor", {})
     planner = sup.get("planner", "claude")
     harness = sup.get("manager", planner)
-    if harness == "opencode":
-        raise ModelError("opencode supports pinned models in lanes only")
-    if harness not in HARNESSES:
-        raise ModelError("unknown manager harness")
+    if harness not in INTERACTIVE:
+        raise ModelError(f"manager must be one of {', '.join(INTERACTIVE)}")
     if "manager" in table.get(harness, {}):
         return harness, resolve(table, harness, "manager")
     wanted = sup.get("planner_model", "") if harness == planner else ""
@@ -109,12 +108,10 @@ def _with_defaults(config: dict[str, Any], profile: dict[str, Any]) -> dict[str,
     if set(profile) != {"supervisor"} or not isinstance(sup, dict) or set(sup) - keys:
         raise ModelError("only model choices under [supervisor] are allowed")
     planner, lanes = sup.get("planner"), sup.get("lane_harnesses")
-    if planner == "opencode":
-        raise ModelError("opencode supports pinned models in lanes only")
-    if planner not in HARNESSES or not isinstance(lanes, list) or not lanes:
-        raise ModelError("supply planner and a nonempty lane_harnesses list")
-    if any(h not in HARNESSES for h in lanes):
-        raise ModelError("unknown lane harness")
+    if planner not in INTERACTIVE:
+        raise ModelError(f"planner must be one of {', '.join(INTERACTIVE)}")
+    if not isinstance(lanes, list) or not lanes or any(h not in HARNESSES for h in lanes):
+        raise ModelError("supply a nonempty lane_harnesses list of supported harnesses")
     effort = sup.get("planner_effort", "default")
     if not isinstance(effort, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", effort):
         raise ModelError("invalid planner_effort")
@@ -122,8 +119,8 @@ def _with_defaults(config: dict[str, Any], profile: dict[str, Any]) -> dict[str,
     table = parse_table(profile)
     reserved = {m for roles in base.values() for m in roles.get(CONSULT, [])}
     for harness, roles in table.items():
-        if harness == "opencode" and ("manager" in roles or "planner" in roles):
-            raise ModelError("opencode supports pinned models in lanes only")
+        if harness not in INTERACTIVE and roles.keys() & {"manager", "planner"}:
+            raise ModelError(f"{harness} supports pinned models in lanes only")
         if CONSULT in roles:
             raise ModelError("consult settings belong in config.toml")
         for names in roles.values():
@@ -144,26 +141,36 @@ def _with_defaults(config: dict[str, Any], profile: dict[str, Any]) -> dict[str,
     return {**config, "supervisor": {**controls, **sup, "models": table}}
 
 
-def load_config(root: Path) -> dict[str, Any]:
-    path = root / ".agent" / "config.toml"
+def _read_toml(path: Path) -> dict[str, Any] | None:
     try:
-        config = tomllib.loads(path.read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        config = {}
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise ModelError(f"{path} cannot be read: {exc}") from exc
-    defaults = path.with_name("models.toml")
+        return None
+
+
+def load_config(root: Path, *, for_controls: bool = False) -> dict[str, Any]:
+    """Keep stop and status usable on invalid input, but never fall back to old models."""
+    path = root / ".agent" / "config.toml"
+    config = None
     try:
-        if defaults.is_symlink():
+        config = _read_toml(path)
+        path = path.with_name("models.toml")
+        if path.is_symlink():
             raise ModelError("expected a regular file")
-        profile = tomllib.loads(defaults.read_text(encoding="utf-8"))
-        if not path.is_file():
+        profile = _read_toml(path)
+        if profile is None:
+            return config or {}
+        if config is None:
             raise ModelError("missing .agent/config.toml")
         return _with_defaults(config, profile)
-    except FileNotFoundError:
-        return config
     except (OSError, ValueError) as exc:
-        raise ModelError(f"{defaults}: {exc}") from exc
+        if not for_controls:
+            raise ModelError(f"{path}: {exc}") from exc
+        settings = (config or {}).get("supervisor", {})
+        if not isinstance(settings, dict):
+            return {}
+        settings.pop("models", None)
+        return config or {}
 
 
 def load_table(root: Path = ROOT) -> Table:

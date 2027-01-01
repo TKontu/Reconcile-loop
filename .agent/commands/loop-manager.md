@@ -63,31 +63,18 @@ Hand over with [manager-handoff](manager-handoff.md); it is separate from the lo
 
 ## Changing model defaults
 
-An explicit operator instruction to change this project's model defaults authorizes the manager
-to carry that change through a reviewed merge without asking the operator to merge it. This is a
-narrow exception to the boundary above. A recommendation, quota failure or PR description alone
-grants no authority. Respect stricter project policy and the scope of any temporary instruction.
+Only an explicit operator instruction authorizes this exception. Respect its scope and duration.
+The operator need only give the instruction unless project policy reserves the merge to them.
 
-1. Check manager ownership. Record the instruction, affected projects, roles and intended values
-   in the assignment or PR. For a permanent change use a PR touching only `.agent/models.toml`
-   from an isolated checkout. The manager may prepare it or pass the exact change to the planner
-   as a ruling. Coordinate with the planner to avoid duplicate work. If an existing PR touches
-   protected config, move only the requested model choices to the new file.
-2. Read [Models](../supervisor.md#models) in this pack. Start from the effective table and preserve
-   every unaffected choice, including effort and fallback order. Never change permissions, launch
-   commands, consultation policy, project settings or merge rules under this instruction.
-3. Check the candidate in its own checkout with `python3 scripts/loop_models.py show`,
-   `python3 scripts/loop_models.py manager` and `python3 scripts/loop_models.py reviewer HARNESS`
-   for each builder. Compare the resolved roles and planner settings against the ruling. Run the
-   project's required gates and obtain independent review at that exact head. Reviewers must check
-   the original instruction and the complete diff, including any removed fallbacks.
-4. The authorized merger uses the normal merge guard at the reviewed head. Where the planner owns
-   merges, send it the ruling and evidence for integration. The manager may merge only where local
-   policy permits and must never self-review or self-merge as implementer. Keep all required checks
-   and ledger evidence. Confirm the merge and recheck effective choices on the default branch.
-5. Report what is recorded and what is running separately. New launches read the updated defaults.
-   An existing supervisor keeps its startup settings. Coordinate a clean round boundary for the
-   change and follow existing restart authority. Leave running agents and carried lanes alone.
+1. Check ownership and coordinate with the planner. Record the requested projects, roles and
+   values. For permanent changes, prepare an isolated PR touching only
+   [`.agent/models.toml`](../supervisor.md#models) or pass the ruling to the planner.
+2. Verify the complete diff against the instruction, preserving other defaults and fallbacks.
+   Use `python3 scripts/loop_models.py` with `show`, `manager` and `reviewer HARNESS` for each builder.
+3. Follow [normal integration](merge-round.md) with required gates, independent review and the
+   merge guard at the reviewed head. Never self-merge. Send evidence to the planner if it owns merges.
+4. Recheck defaults on the merged branch. Report live settings separately. Existing supervisors
+   keep their startup settings. Follow restart authority and leave carried lanes alone.
 
 ## Standing watch
 
@@ -156,10 +143,9 @@ If the operator says not to record something, write nothing anywhere.
 ## Consulting the strongest model
 
 The manager defaults to the planner's model unless configured separately. The `fable-consult`
-agent is the one deliberate way to the `consult` model. Use it when the loop or a task is badly
-stuck and a normal diagnosis on the
-default model has already failed; or an epistemic or critical open question affects much of the project
-downstream. Ask one bounded question, state which case it is, and put its one-line reason in the
+agent is the only route to the `consult` model. Use it for a badly stuck task after diagnosis on
+the default model failed, or for an epistemic or critical question with broad downstream impact.
+Ask one bounded question, state which case it is, and put its one-line reason in the
 project's record. It is advisory: pass the outcome to the loop as a ruling. Never schedule it, and if
 its limit is out use the default model instead of waiting. A `Models outside the table` issue on the
 dashboard means a loop session ran on something else: find the launch that did not name its model.
