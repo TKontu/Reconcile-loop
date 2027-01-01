@@ -635,6 +635,13 @@ class RoutingTests(unittest.TestCase):
         _, _, lines = self.dispatch([result([], 0, "ok", "")], "watch", unavailable={"agy"})
         self.assertEqual(lines[0][0], "codex")
 
+    def test_claude_weekly_limit(self):
+        result = lm.subprocess.CompletedProcess
+        notice = "You've hit your weekly limit · resets Dec 18, 2pm (UTC)"
+        _, _, lines = self.dispatch([result([], 1, "", notice), result([], 0, "ok", "")],
+                                    "advice", prefer="claude")
+        self.assertEqual([line[0] for line in lines], ["claude", "codex"])
+
     def test_dispatch_skips_blocked_reviewers_and_cannot_use_consult_models(self):
         ok = lm.subprocess.CompletedProcess([], 0, "ok", "")
         _, _, lines = self.dispatch([ok], "review", builder="claude", unavailable={"codex"})

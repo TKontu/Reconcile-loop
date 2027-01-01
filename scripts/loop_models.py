@@ -415,7 +415,7 @@ QUOTA = re.compile(
     r"^(?:error: |⚠\s*)?(?:you['’]ve (?:hit|reached) your "
     r"(?:(?:google ai ultra|claude(?: code)?|codex|weekly|session|5-hour|usage|quota) )+limit|"
     r"(?:5-hour )?(?:(?:individual|third-party|weekly) )?(?:quota (?:limit )?|usage limit )reached)"
-    r"(?=$|[.,:·∙]|\s+(?:resets?|try again)\b)",
+    r"(?=$|\s*[.,:·∙]|\s+(?:resets?|try again)\b)",
     re.IGNORECASE,
 )
 
