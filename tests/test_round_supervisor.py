@@ -495,6 +495,40 @@ class StateTests(unittest.TestCase):
         self.assertIn("stop-after-round", self.health()[0])
         self.assertRegex(rs.code_version(), r"^[0-9a-f]{12}$")
 
+    def test_manager_hears_each_update_once_and_failed_delivery_can_retry(self):
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        with (
+            mock.patch.object(rs, "code_version", return_value=sup.version) as version,
+            mock.patch.object(rs, "tell_manager", side_effect=[False, True, True]) as tell,
+        ):
+            sup.check_version(0)
+            tell.assert_not_called()
+            version.return_value = "new-code"
+            for now in (1, 2, 3, 5000):
+                sup.check_version(now)
+            self.assertEqual(tell.call_count, 2)
+            self.assertIn("stop-after-round", tell.call_args.args[0])
+            self.assertNotIn("installer", tell.call_args.args[0])
+            version.return_value = "newer-code"
+            sup.check_version(5001)
+            self.assertEqual(tell.call_count, 3)
+
+    def test_shared_pack_instructions_can_change_without_a_runtime_restart(self):
+        sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+        lock = self.tmp / ".agent/pack.lock"
+        lock.parent.mkdir()
+        lock.write_text(json.dumps({"shared": str(Path(rs.__file__).parent), "pack": "old"}))
+        with mock.patch.object(rs, "_run", return_value=(0, "new\n")), mock.patch.object(rs, "tell_manager") as tell:
+            sup.check_version(1)
+            sup.check_version(2)
+            tell.assert_called_once()
+            self.assertIn("dry-run", tell.call_args.args[0])
+            self.assertIn(".agent/commands/loop-manager.md", tell.call_args.args[0])
+            self.assertNotIn("stop-after-round", tell.call_args.args[0])
+            lock.write_text(json.dumps({"shared": str(Path(rs.__file__).parent), "pack": "new"}))
+            sup.check_version(3)
+            tell.assert_called_once()
+
     def test_prompts_and_launches_name_the_projects_own_entry_points(self):
         sibling = Path(rs.__file__).resolve().with_name("lanes.py")
         self.assertEqual(rs.entry("lanes.py"), sibling)  # a plain copy: the same file

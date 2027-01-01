@@ -333,6 +333,9 @@ named `loop-manager-<repo>` (or listed in `[supervisor] manager_names`). A termi
 matched, so a planner that once ran the loop-manager command still counts.
 
 To watch the loop from a separate session, use the [loop-manager](commands/loop-manager.md) helper.
+At round boundaries the supervisor also prompts the manager when the loaded scripts change on
+disk or a shared clone's revision differs from the installed pack lock. It retries failed delivery
+at a later boundary. The notice itself never installs files or restarts the loop.
 One session manages a loop at a time: `round_supervisor.py manager take` makes the calling pane the
 manager (`.agent-runs/loop-manager/owner.json`) and tells the previous one, Claude or agy, to run
 [manager-handoff](commands/manager-handoff.md) and stop. The supervisor prompts the recorded
