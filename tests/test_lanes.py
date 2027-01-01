@@ -239,7 +239,7 @@ class StartTests(LaneTestCase):
         (self.root / ".agent/config.toml").write_text('[supervisor.models]\ncodex = "default"\n')
         self.start(cmd=None, agent="codex", role="watch")
         started = next(c for c in self.world.calls if c[1:3] == ["agent", "start"])
-        self.assertIn("gpt-6.1-terra", started)
+        self.assertIn("gpt-6.2-sol", started)
         self.assertIn('model_reasoning_effort="low"', started)
 
     def test_an_agent_lane_names_the_model_of_its_role(self):

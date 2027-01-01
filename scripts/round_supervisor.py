@@ -2041,6 +2041,9 @@ def manager_take(herdr: Herdr | None = None, old_pane: str = "", now: float | No
     # Shimmed projects may still have older local instructions.
     procedure = Path(__file__).resolve().parents[1] / ".agent/commands/loop-manager.md"
     print(f"Operator-directed .agent/models.toml changes: {procedure} (Changing model defaults)")
+    with contextlib.suppress(loop_models.ModelError):  # invalid profiles must not block takeover
+        for line in loop_models.consult_rules(loop_models.parse_table(CONFIG)):
+            print(line)
     print("supervisor run:", "alive" if _held(STATE / "lock") else "not running")
     return status()
 

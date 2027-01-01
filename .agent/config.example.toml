@@ -51,12 +51,12 @@ operator_paths = []   # extra locked paths; .agent/config.toml, .claude/* and th
 # refused. The first of a list is the default.
 # planner: rounds. increment: implementation, fixes. review (optional; increment stands in): reviews,
 # run on another harness than the builder's when two are listed. watch: CI polling, small chores.
-# consult: one deliberate question through the fable-consult agent, by the planner or the manager;
+# consult: one deliberate question via fable-consult at high effort or agy Carbon High for keystone decisions,
 # never a round, a lane or a review.
 # [supervisor.models]               # enable only authorized harnesses (see supervisor.md)
 # claude = "default"                # Opus 5.5, Haiku for watches
-# agy = "default"                   # Neon medium, Neon low for watches
-# codex = "default"                 # Astra low for planning, Terra for execution
+# agy = "default"                   # Neon medium, Helium low for watches
+# codex = "default"                 # Astra low for planning, Terra for execution, Sol low for watches
 #
 # To customize one harness, replace its entry above with a table like this one.
 # [supervisor.models.claude]
