@@ -349,9 +349,18 @@ def goal_rules(text: str, config: dict[str, Any]) -> str:
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         seen = f"unknown, the status cannot be read ({exc})"[:200]
     rules = GOAL_RULES.format(repo=goal.get("repo"), red=seen, script=entry(SCRIPT))
-    if goal.get("refresh"):
-        rules += (f"- After merging work for a row, refresh its status: {shlex.join(map(str, goal['refresh']))}"
-                  " (the row stays red until this check passes).\n")
+    refresh = goal.get("refresh")
+    if refresh is not None:
+        ok = isinstance(refresh, list) and refresh and all(
+            isinstance(a, str) and a and "\n" not in a and "\r" not in a for a in refresh
+        )
+        rules += (
+            f"- After merging work for a row, refresh its status: {shlex.join(refresh)}"
+            " (the row stays red until this check passes).\n"
+            if ok
+            else "- [goal] refresh in .agent/config.toml is malformed (needs a list of one-line strings);"
+            " tell the operator with note --kind open --class critical.\n"
+        )
     return text.replace(BACKLOG_STEP, GOAL_STEP) + rules
 
 
