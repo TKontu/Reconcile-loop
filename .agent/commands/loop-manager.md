@@ -99,6 +99,13 @@ it cannot clear them. Restart the loop without asking when any of these holds:
 
 Each prompt is also the time to look at what the loop cannot see itself:
 
+- On a Reconcile-loop update, compare the shared pack in `.agent/pack.lock` with the installed
+  files. Run its `scripts/install.py PROJECT --shim --dry-run` from the pack root. Coordinate
+  one update with the planner in an isolated checkout, preserve project edits and intentional
+  deletions, and follow normal review and merge policy. Reload the merged instructions.
+  Only a runtime change calls for a restart. Under existing restart authority, use
+  `stop-after-round`, wait for a clean exit and resume with the same settings and remaining
+  time. Respect other stops, halts, waits and carried lanes. Leave stopped loops stopped.
 - `open` notes addressed to the loop manager (for example a second-repo PR ready to merge).
 - Carried long-running service lanes (a review server, a dashboard): a lane listed as carried but
   `dead` in `lanes.py status` is not restarted by the loop. Report it once with its recorded resume

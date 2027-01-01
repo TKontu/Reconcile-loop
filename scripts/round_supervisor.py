@@ -680,10 +680,20 @@ def _load(path: Path) -> dict[str, Any] | None:
 def code_version() -> str:
     """The supervisor code on disk now (this file, or the shared clone's under --shim)."""
     digest = hashlib.sha256()
-    for path in (Path(__file__), Path(loop_models.__file__ or "")):
+    for path in (Path(__file__), Path(loop_models.__file__), Path(_LANES.__file__)):
         with contextlib.suppress(OSError):
             digest.update(path.resolve().read_bytes())
     return digest.hexdigest()[:12]
+
+
+def shared_update() -> str:
+    """Compare a shim installation with its local pack, using the installer's version format."""
+    lock = _load(ROOT / ".agent/pack.lock") or {}
+    scripts = Path(__file__).resolve().parent
+    if lock.get("shared") != str(scripts):
+        return ""
+    rc, out = _run(["git", "-C", str(scripts.parent), "describe", "--tags", "--always"], 5)
+    return out.strip() if not rc and out.strip() != lock.get("pack") else ""
 
 
 def log(message: str) -> None:
@@ -823,6 +833,7 @@ class Supervisor:
         self.lanes_at = 0.0
         self.wait: dict[str, Any] | None = None  # set between a --wake-on round and the next
         self.version = code_version()
+        self.notified_update = None
         self.errors: list[float] = []
         self.health_at: dict[str, float] = {}
         self.held_since: dict[str, float] = {}  # lane worktree -> when cleanup first held it
@@ -841,10 +852,26 @@ class Supervisor:
             self.health("tick-errors", f"{len(self.errors)} tick errors in {minutes} min: {exc!r}", now)
 
     def check_version(self, now: float) -> None:
-        """Between rounds: remind the operator to restart a supervisor whose code was updated."""
-        if (found := code_version()) != self.version:
+        """Notify the manager at the existing round boundary, once per change and owner."""
+        found, pack = code_version(), shared_update()
+        changed = found != self.version
+        if changed:
             text = f"Supervisor runs {self.version}, disk has {found}: stop-after-round, then up"
             self.health("version", text, now)
+        if not changed and not pack:
+            self.notified_update = None
+            return
+        update = (found, pack, manager_owner().get("pane"))
+        if update == self.notified_update:
+            return
+        message = "Reconcile-loop update. "
+        if pack:
+            message += "Run the shared installer --dry-run and refresh local instructions in isolation. "
+        if changed:
+            message += "Runtime changed. If authorized use stop-after-round then resume with the same settings. "
+        message += "Preserve stop requests, waits and carried lanes."
+        if tell_manager(message, self.herdr.run):
+            self.notified_update = update
 
     def pin_model(self) -> None:
         """Settle the planner's model before anything starts; never the CLI's own default."""
@@ -1912,7 +1939,7 @@ def manager_take(herdr: Herdr | None = None, old_pane: str = "", now: float | No
     return status()
 
 
-def tell_manager(event: str, run: Run = _run) -> None:
+def tell_manager(event: str, run: Run = _run) -> bool:
     """Prompt the loop manager's pane about a loop event, so the manager needs no timed check.
 
     Sent on a round completion, a halt, an ``open`` item and a ``run`` that exits without a halt.
@@ -1920,7 +1947,7 @@ def tell_manager(event: str, run: Run = _run) -> None:
     """
     pane = manager_owner().get("pane")
     if not pane or pane == _my_pane():
-        return
+        return False
     text = (
         f"Loop {NAMES['slug']}: {event}"[:400]
         + ". Handle it per the Standing watch in .agent/commands/loop-manager.md; set no timer."
@@ -1928,6 +1955,7 @@ def tell_manager(event: str, run: Run = _run) -> None:
     rc, out = run(["herdr", "agent", "prompt", pane, text], 30)
     if rc:
         log(f"loop manager {pane} not told ({out.strip()[:160]}): {event[:160]}")
+    return rc == 0
 
 
 def manager_check() -> int:
