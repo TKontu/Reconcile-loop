@@ -20,6 +20,7 @@ starting the ``fable-consult`` agent, never as a model parameter. The other CLIs
 here: for them the named model is the rule. ``audit`` reads what really ran (Claude and Codex
 transcripts; agy and opencode keep none this script reads).
 
+    dispatch ROLE TASK [--builder HARNESS] | manager [--launch]
     show | run HARNESS [--role ROLE] [--model M] -- ARGS... | reviewer BUILDER | audit [--hours N]
 """
 
@@ -29,6 +30,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -41,6 +43,13 @@ from typing import Any
 ROOT = Path(os.environ.get("ROUND_SUPERVISOR_ROOT", Path(__file__).resolve().parents[1]))
 INTERACTIVE = ("claude", "codex", "agy")
 HARNESSES = (*INTERACTIVE, "opencode")
+FALLBACKS = ("codex", "claude", "agy")  # OpenCode remains an explicit lane choice
+# Only a harness explicitly set to "default" opts in. Consult models stay in protected config.
+DEFAULTS = {
+    "agy": ("gemini-4-neon-medium", "gemini-4-neon-medium", "gemini-4-neon-low"),
+    "codex": ("gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.1-terra"),
+    "claude": ("claude-opus-5-5", "claude-opus-5-5", "claude-haiku-5-5"),
+}
 ROLES = ("planner", "increment", "review", "watch")  # what the loop itself may launch
 CONSULT = "consult"
 CONSULT_AGENT = "fable-consult"
@@ -63,6 +72,10 @@ def parse_table(config: dict[str, Any]) -> Table:
     table: Table = {}
     for harness, roles in raw.items():
         where = f"[supervisor.models.{harness}]"
+        if roles == "default" and harness in DEFAULTS:
+            planner, worker, watch = DEFAULTS[harness]
+            roles = {"manager": planner, "planner": planner, "increment": worker,
+                     "review": planner, "watch": watch}
         if harness not in HARNESSES or not isinstance(roles, dict):
             raise ModelError(f"{where}: harness must be one of {', '.join(HARNESSES)}")
         table[harness] = {}
@@ -89,12 +102,27 @@ def parse_table(config: dict[str, Any]) -> Table:
     return table
 
 
-def manager_default(config: dict[str, Any], table: Table) -> tuple[str, str]:
+def unavailable_harnesses(root: Path) -> set[str]:
+    limits = _state(root / ".agent-runs" / "supervisor" / "planner-limits.json")
+    return {h for h, until in limits.items() if isinstance(until, (int, float)) and until > time.time()}
+
+
+def manager_default(
+    config: dict[str, Any], table: Table, unavailable: Iterable[str] = ()
+) -> tuple[str, str]:
     sup = config.get("supervisor", {})
     planner = sup.get("planner", "claude")
     harness = sup.get("manager", planner)
     if harness not in INTERACTIVE:
         raise ModelError(f"manager must be one of {', '.join(INTERACTIVE)}")
+    if harness in unavailable:
+        for other in FALLBACKS:
+            roles = table.get(other, {})
+            if other not in unavailable and roles.keys() & {"manager", "planner"} and shutil.which(other):
+                harness = other
+                break
+        else:
+            raise ModelError("no available manager harness")
     if "manager" in table.get(harness, {}):
         return harness, resolve(table, harness, "manager")
     wanted = sup.get("planner_model", "") if harness == planner else ""
@@ -231,6 +259,8 @@ def reviewer(table: Table, builder: str) -> tuple[str, str]:
 
 def launch_args(table: Table, harness: str, model: str, role: str = "increment") -> list[str]:
     """The flags that pin a session to ``model`` (and Claude subagents to the loop's models)."""
+    if harness == "codex" and role in ("manager", "watch") and model in DEFAULTS["codex"]:
+        return ["-m", model, "-c", 'model_reasoning_effort="low"']
     if harness != "claude":
         return ["--model" if harness == "agy" else "-m", model]
     args = ["--model", model]
@@ -380,6 +410,71 @@ def command(
     return [harness, *args[:sub], *pinned, *args[sub:]]
 
 
+# Only an actual terminal notice can replay a task. A test failure or discussion of limits cannot.
+QUOTA = re.compile(
+    r"^(?:error: |⚠\s*)?(?:you['’]ve (?:hit|reached) your [^\n]{0,60}limit|"
+    r"(?:(?:individual|third-party|weekly|5-hour) )?(?:quota (?:limit )?|usage limit )reached)\b",
+    re.IGNORECASE,
+)
+
+
+def dispatch(
+    config: dict[str, Any], role: str, task: str, *, builder: str = "",
+    prefer: str = "", unavailable: Iterable[str] = (),
+) -> int:
+    """One portable headless task, sequential attempts in the same checkout, no shell or flag replay."""
+    if not task.strip() or task.lstrip().startswith("-"):
+        raise ModelError("supply a task starting with text")
+    table = parse_table(config)
+    sup = config.get("supervisor", {})
+    order = list(dict.fromkeys(sup.get("lane_harnesses") or table))
+    if role == "review":
+        if not builder:
+            raise ModelError("review requires --builder HARNESS")
+        order = sorted(table, key=lambda h: (h == builder, "review" not in table[h]))
+    if role == "advice":
+        first = prefer or sup.get("planner", "claude")
+        order = sorted(FALLBACKS, key=lambda h: h != first)
+    attempted = False
+    for harness in order:
+        if harness not in table or harness in unavailable or not shutil.which(harness):
+            continue
+        try:
+            model = resolve(table, harness, "planner" if role == "advice" else role)
+        except ModelError:
+            continue
+        if re.search("fable|carbon-high|hydrogen", model, re.I):
+            continue
+        line = {"codex": ["codex", "exec"], "opencode": ["opencode", "run"]}.get(harness, [harness])
+        line += launch_args(table, harness, model, role)
+        if role == "advice":
+            line += {
+                "codex": ["-c", 'model_reasoning_effort="high"', "--sandbox", "read-only"],
+                "claude": ["--effort", "high", "--tools", ""],
+                "agy": ["--effort", "high", "--mode", "plan"],
+            }[harness]
+        elif harness == "agy" and role in ("review", "watch"):
+            line += review_args(review_allow())
+        else:
+            line += unattended_args(harness, sup.get("permission_mode", ""))
+        prompt = task
+        if attempted:
+            prompt = ("Previous harness hit quota. Check existing work and results first. "
+                      "Continue only unfinished steps, never repeat completed actions.\n" + task)
+        line += ["-p" if harness in ("agy", "claude") else "--", prompt]
+        print(f"{role} on {harness} ({model})", file=sys.stderr)
+        done = subprocess.run(line, text=True, capture_output=True, check=False)
+        if any(QUOTA.match(stream.strip().splitlines()[-1])
+               for stream in (done.stderr, done.stdout) if stream.strip()):
+            print(f"{harness} at quota", file=sys.stderr)
+            attempted = True
+            continue
+        sys.stdout.write(done.stdout)
+        sys.stderr.write(done.stderr)
+        return done.returncode
+    raise ModelError(f"no available {role} harness")
+
+
 def take_model(extra: Sequence[str]) -> tuple[str, tuple[str, ...]]:
     """A ``--model`` among the extra planner flags, and the other flags without it."""
     model, rest, flags = "", [], iter(extra)
@@ -403,8 +498,9 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
         "  default.",
         "  increment: implementation and fixes; review: reviews (increment if unset). watch: CI",
         "  polling, lookups, small chores.",
-        f"  Start headless lanes with {python} scripts/loop_models.py run <harness> --role <role>",
-        "  -- <flags>. No other model in a lane, subagent or script.",
+        f'  For headless tasks use {python} scripts/loop_models.py dispatch <role> "<task>" in',
+        "  the assigned checkout. It retries on quota. Pass --builder <harness> for review.",
+        "  For one higher-effort advisory question use dispatch advice. Never schedule consult models.",
     ]
     if table.get("claude", {}).get(CONSULT):
         lines += [
@@ -418,7 +514,8 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
         lines += [
             "  Cross-model review: review each lane's work on another harness than the one that",
             f"  built it ({python} scripts/loop_models.py reviewer <builder harness> names it).",
-            f"  Start it with {python} scripts/loop_models.py run <harness> --role review -- <flags>",
+            f'  Use {python} scripts/loop_models.py dispatch review --builder <builder> "<task>".',
+            f"  For a pinned review only: {python} scripts/loop_models.py run <harness> --role review -- <flags>",
             '  "<task>" > <verdict file>. agy: -p and no permission flag (it gets a read, build and',
             "  test allow list; no push, merge or PR comment); Claude and Codex: their usual print",
             "  and unattended flags (Codex: exec). If it cannot start or is refused,",
@@ -643,6 +740,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument("harness", choices=HARNESSES)
     run_p.add_argument("--role", choices=ROLES, default="increment")
     run_p.add_argument("--model", default="")
+    route = sub.add_parser("dispatch", help="run a portable headless task with quota failover")
+    route.add_argument("role", choices=("increment", "review", "watch", "advice"))
+    route.add_argument("task")
+    route.add_argument("--builder", choices=HARNESSES, default="")
+    route.add_argument("--prefer", choices=INTERACTIVE, default="", help="first advisor")
     review_p = sub.add_parser("reviewer", help="the harness and model to review BUILDER's work")
     review_p.add_argument("builder", choices=HARNESSES)
     audit_p = sub.add_parser("audit", help="models lane worktrees really ran on, outside the table")
@@ -654,10 +756,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if passed and args.action != "run":
         parser.error("only `run` takes arguments after --")
     try:
+        if args.action == "dispatch":
+            return dispatch(load_config(ROOT), args.role, args.task, builder=args.builder, prefer=args.prefer,
+                            unavailable=unavailable_harnesses(ROOT))
         if args.action == "manager":
             config = load_config(ROOT)
             table = parse_table(config)
-            harness, model = manager_default(config, table)
+            harness, model = manager_default(config, table, unavailable_harnesses(ROOT) if args.launch else ())
             if args.launch:
                 os.execvp(harness, [harness, *launch_args(table, harness, model, "manager")])
             print(harness, model)
@@ -669,7 +774,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"{harness} {role}: {', '.join(names)}")
             return 0 if table else print("no [supervisor.models] table") or 1
         if args.action == "reviewer":
-            harness, model = reviewer(table, args.builder)
+            limited = unavailable_harnesses(ROOT)
+            harness, model = reviewer({h: r for h, r in table.items() if h not in limited}, args.builder)
             if not model:
                 raise ModelError("no review or increment model in [supervisor.models]")
             print(harness, model)

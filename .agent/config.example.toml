@@ -53,23 +53,17 @@ operator_paths = []   # extra locked paths; .agent/config.toml, .claude/* and th
 # run on another harness than the builder's when two are listed. watch: CI polling, small chores.
 # consult: one deliberate question through the fable-consult agent, by the planner or the manager;
 # never a round, a lane or a review.
+# [supervisor.models]               # enable only authorized harnesses (see supervisor.md)
+# claude = "default"                # Opus 5.5, Haiku for watches
+# agy = "default"                   # Neon medium, Neon low for watches
+# codex = "default"                 # Astra low for planning, Terra for execution
+#
+# To customize one harness, replace its entry above with a table like this one.
 # [supervisor.models.claude]
 # planner = "claude-opus-5-5"
 # increment = ["claude-opus-5-5", "claude-sonnet-5-5"]
 # watch = ["claude-haiku-5-5", "claude-sonnet-5-5"]
 # consult = "claude-fable-5-2"
-#
-# [supervisor.models.agy]           # Gemini runs on agy's own quota. Claude through agy
-#                                   # (claude-opus-5-5-high, claude-sonnet-5-5-medium, ...) uses a
-#                                   # separate, smaller third-party quota: list it after these.
-# planner = "gemini-4-neon-high"
-# increment = ["gemini-4-neon-medium", "gemini-4-neon-low"]
-# watch = ["gemini-4-neon-low", "gemini-helium-low"]
-# consult = "gemini-4-carbon-high"
-#
-# [supervisor.models.codex]
-# planner = "gpt-6.2-astra"
-# increment = "gpt-6.2-astra"
 #
 # [supervisor.models.opencode]      # lanes only; every harness in lane_harnesses needs an increment model
 # increment = "provider/model-id"   # placeholder: pick one from `opencode models`

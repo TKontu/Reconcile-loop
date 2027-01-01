@@ -1,6 +1,6 @@
 # Optional round supervisor
 
-`scripts/round_supervisor.py` runs the loop unattended: one fresh Claude Code session per round,
+`scripts/round_supervisor.py` runs the loop unattended: one fresh planner session per round,
 started and watched inside the Herdr terminal multiplexer. It is an add-on. The protocol, the phase
 procedures and `scripts/round.py` never depend on it; delete the script and the loop still runs by
 hand. The supervisor itself is a plain process with no LLM; the only model is the per-round
@@ -128,7 +128,7 @@ python3 $L cleanup           # dry run; --go acts
 | Transcript silent (subagents included) | 45 min | Nudge |
 | No change in default branch, PR heads or round ledgers | 3 h | Nudge |
 | Approval dialog unanswered | 30 min | Notify, refuse with Esc, tell the agent. Never approves |
-| Usage-limit notice on screen (Claude Code or agy wording) | until the reset time it names plus 5 min; 6 h when it names none | Wait, then close the notice and ask the planner to continue. No nudge spent; at most 3 such prompts without outward progress |
+| Usage-limit notice on screen (Claude Code or agy wording) | until the reset time it names plus 5 min; 6 h when it names none | Switch planners. If all are limited, wait and retry. No nudge spent; at most 3 such prompts without outward progress |
 | 3 nudges with no outward progress | | Recycle: new session; takeoff rebuilds from Git |
 | 3 nudges in a row that Herdr could not deliver | | Recycle, named as such; an undelivered nudge does not count as silence |
 | Round older than, not counting time waited on a usage limit | 12 h | Recycle |
@@ -160,7 +160,9 @@ Running lanes stay in place. The preferred planner returns at a round boundary a
 
 The configured or command-line planner comes first. The alternatives are Codex, Claude and agy, in
 that order, skipping unavailable CLIs and providers without a planner model in the effective table.
-Only the preferred CLI receives its extra flags and effort. A single-provider profile stays on that
+Only the preferred CLI receives its extra flags and configured effort. Fallbacks use their own
+role defaults. If a replacement disappears within two polls, try the next planner in the same round.
+A single-provider profile stays on that
 provider. The prompt skips exhausted providers for new lanes, using other authorized increment
 models if the preferred executor list is exhausted.
 
@@ -246,20 +248,45 @@ Every launch names a model. By default the table lives in `.agent/config.toml`. 
 [operator-directed changes](commands/loop-manager.md#changing-model-defaults), a tracked
 `.agent/models.toml` replaces the active harnesses, role lists, planner (including any
 `planner_model` pin), effort and lane order. Removing it restores the original defaults.
-Here is a Codex-only example.
+Opt each authorized harness into the shared defaults, keeping the project's preferred order.
+An explicit role table for a harness still works in place of its `"default"` entry.
 
 ```toml
 [supervisor]
-planner = "codex"
-planner_effort = "medium"
-lane_harnesses = ["codex"]
+planner = "agy"
+lane_harnesses = ["agy", "codex", "claude"]
 
-[supervisor.models.codex]
-planner = "gpt-6.3-astra"
-increment = "gpt-6.1-terra"
-review = "gpt-6.3-astra"
-watch = "gpt-6.1-terra"
+[supervisor.models]
+agy = "default"
+codex = "default"
+claude = "default"
 ```
+
+| Harness | Manager and planner | Execution and fixes | Watch | Review |
+|---|---|---|---|---|
+| agy | Neon medium | Neon medium | Neon low | Neon medium |
+| Codex | Astra 6.3 low | Terra 6.1 | Terra 6.1 low | Astra 6.3 |
+| Claude | Opus 5.5 | Opus 5.5 | Haiku 5.5 | Opus 5.5 |
+
+`show` prints exact IDs. An explicit planner effort overrides the preferred planner's default.
+For portable headless work, run one task from its assigned checkout. For example,
+
+```sh
+python3 scripts/loop_models.py dispatch increment "Implement the assigned change"
+python3 scripts/loop_models.py dispatch review --builder codex "Review the pinned head"
+python3 scripts/loop_models.py dispatch watch "Check the required CI jobs"
+python3 scripts/loop_models.py dispatch advice --prefer claude "Assess this design tradeoff"
+```
+
+Dispatch skips unavailable CLIs and known planner limits. It tries each eligible harness once
+on a terminal quota notice, including a zero exit from agy. It preserves the checkout, asks the
+replacement to inspect partial work, and writes the actual harness to stderr. Keep irreversible
+actions outside retryable tasks. Other failures return directly. Use `run` for explicitly pinned
+commands with native flags. Interactive agent lanes stay with their owner for handoff.
+
+Advice requests high effort on an authorized planner model for one question. The separate
+restrictions on Fable and Carbon still apply. New manager launches skip known planner limits.
+A running interactive manager keeps its session and any unsent input.
 
 Specify a planner and at least one lane harness. Give each builder an increment model. The first
 ID in each list is the default. Claude, agy and Codex support interactive roles. OpenCode supports

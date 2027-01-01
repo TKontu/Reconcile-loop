@@ -587,6 +587,18 @@ class StateTests(unittest.TestCase):
         return sup
 
     @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_fallback_planner_gets_its_own_effort_and_early_exit_tries_next(self, clock):
+        sup = self.quota_planner({"agy": "default", "codex": "default", "claude": "default"})
+        sup.planner_effort = "medium"
+        self.assertTrue(sup.step())
+        self.assertEqual(sup.herdr.start.call_args.kwargs["effort"], "low")
+        clock.return_value += 61
+        sup.observe.return_value = obs(661, status=None)
+        self.assertTrue(sup.step())
+        self.assertEqual((sup.planner, sup.t.round), ("claude", 4))
+        self.assertEqual(sup.herdr.start.call_args.kwargs["effort"], "")
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
     def test_quota_switch_continues_same_round_on_authorized_planner(self, clock):
         sup = self.quota_planner({"agy": {"planner": "gemini", "increment": "neon"},
                                   "codex": {"planner": "astra", "increment": "sol"},

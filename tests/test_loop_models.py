@@ -574,5 +574,87 @@ class RunCliTests(unittest.TestCase):
         execvp.assert_not_called()
 
 
+class RoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {"supervisor": {"planner": "agy", "lane_harnesses": ["agy", "codex", "claude"],
+                                     "models": dict.fromkeys(lm.INTERACTIVE, "default")}}
+        self.table = lm.parse_table(self.config)
+        patch = mock.patch.object(lm.shutil, "which", side_effect=lambda h: h)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_role_defaults_are_opt_in(self):
+        for h, planner, worker, watch in [
+            ("agy", "gemini-4-neon-medium", "gemini-4-neon-medium", "gemini-4-neon-low"),
+            ("codex", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.1-terra"),
+            ("claude", "claude-opus-5-5", "claude-opus-5-5", "claude-haiku-5-5"),
+        ]:
+            self.assertEqual(lm.resolve(self.table, h, "planner"), planner)
+            self.assertEqual(lm.resolve(self.table, h, "increment"), worker)
+            self.assertEqual(lm.resolve(self.table, h, "watch"), watch)
+            self.assertEqual(lm.manager_default({"supervisor": {"manager": h}}, self.table), (h, planner))
+        for role in ("manager", "watch"):
+            argv = lm.launch_args(self.table, "codex", lm.resolve(self.table, "codex", role), role)
+            self.assertIn('model_reasoning_effort="low"', argv)
+        self.assertNotIn("agy", TABLE)
+        with self.assertRaises(lm.ModelError):
+            lm.parse_table({"supervisor": {"models": {"opencode": "default"}}})
+
+    def test_manager_uses_available_harness_only(self):
+        self.assertEqual(lm.manager_default(self.config, self.table, {"agy"}), ("codex", "gpt-6.3-astra"))
+        with self.assertRaises(lm.ModelError):
+            lm.manager_default(self.config, self.table, set(lm.INTERACTIVE))
+
+    def dispatch(self, results, role="increment", **kwargs):
+        out = io.StringIO()
+        with mock.patch.object(lm.subprocess, "run", side_effect=results) as run, redirect_stdout(out), mock.patch("sys.stderr"):
+            rc = lm.dispatch(self.config, role, "the task", **kwargs)
+        return rc, out.getvalue(), [call.args[0] for call in run.call_args_list]
+
+    def test_dispatch_retries_only_quota_on_same_task(self):
+        result = lm.subprocess.CompletedProcess
+        rc, output, lines = self.dispatch([result([], 0, "Quota limit reached. Resets in 3h", ""),
+                                         result([], 1, "", "ERROR: You've hit your usage limit."),
+                                         result([], 0, "done", "")])
+        self.assertEqual((rc, output), (0, "done"))
+        self.assertEqual([line[0] for line in lines], ["agy", "codex", "claude"])
+        self.assertIn("gpt-6.1-terra", lines[1])
+        self.assertTrue(all(line[-1].endswith("the task") for line in lines))
+        self.assertNotIn("--dangerously-skip-permissions", lines[1])
+        for rc, text in [(1, "build failed"), (0, "tests cover quota limit reached")]:
+            code, _, lines = self.dispatch([result([], rc, text, "")])
+            self.assertEqual((code, len(lines)), (rc, 1))
+
+    def test_dispatch_skips_blocked_reviewers_and_cannot_use_consult_models(self):
+        ok = lm.subprocess.CompletedProcess([], 0, "ok", "")
+        _, _, lines = self.dispatch([ok], "review", builder="claude", unavailable={"codex"})
+        self.assertEqual(lines[0][0], "agy")
+        self.assertIn("--settings", lines[0])
+        self.assertNotIn("--dangerously-skip-permissions", lines[0])
+        _, _, lines = self.dispatch([ok], "advice", unavailable={"agy"})
+        self.assertIn('model_reasoning_effort="high"', lines[0])
+        self.assertIn("gpt-6.3-astra", lines[0])
+        with self.assertRaises(lm.ModelError):
+            self.dispatch([], unavailable=set(lm.INTERACTIVE))
+
+    def test_advice_is_bounded_and_pinned_on_each_harness(self):
+        for h in lm.INTERACTIVE:
+            _, _, lines = self.dispatch([lm.subprocess.CompletedProcess([], 0, "ok", "")],
+                                        "advice", prefer=h)
+            self.assertEqual(lines[0][0], h)
+            self.assertIn(lm.resolve(self.table, h, "planner"), lines[0])
+            self.assertNotIn("--dangerously-skip-permissions", lines[0])
+            if h != "codex":
+                self.assertIn("high", lines[0])
+
+    def test_profile_expands_only_named_harnesses_and_keeps_consult_protected(self):
+        self.config["supervisor"]["models"].pop("codex")
+        self.config["supervisor"]["lane_harnesses"] = ["agy"]
+        table = lm.parse_table(lm._with_defaults(CONFIG, self.config))
+        self.assertNotIn("codex", table)
+        self.assertEqual(table["claude"]["consult"], ["claude-fable-5-2"])
+        self.assertNotIn("claude-fable-5-2", lm.loop_models(table, "claude"))
+
+
 if __name__ == "__main__":
     unittest.main()
