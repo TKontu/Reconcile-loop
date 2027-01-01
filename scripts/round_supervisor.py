@@ -323,11 +323,12 @@ def harness_rules(config: dict[str, Any], unavailable: Sequence[str] = ()) -> st
     table = loop_models.parse_table(config)
     lines = loop_models.prompt_rules(table)
     order = [str(h) for h in sup.get("lane_harnesses") or []]
+    if unavailable:
+        lines.append("- At quota: " + ", ".join(unavailable) + ". Do not dispatch new work there.")
     if order and unavailable:
         order = [h for h in order if h not in unavailable]
         if not order:
             order = [h for h in FALLBACKS if h not in unavailable and table.get(h, {}).get("increment")]
-        lines.append("- At quota: " + ", ".join(unavailable) + ". Do not dispatch new work there.")
     if not order:
         return "\n".join(lines) + "\n" if lines else ""
     commands = sup.get("harness_commands", {})
@@ -524,9 +525,8 @@ def decide(cfg: Config, t: Tracker, o: Observation) -> Action:
         return Action("wait", "blocked on a dialog")
     t.blocked_since = None
 
-    # Give the supervisor a deadline for routing around the limit or, without an alternate, waiting
-    # until the reset time the notice names, else for
-    # limit_max_s. Then the planner is asked to continue. Those prompts are bounded like nudges,
+    # Give the supervisor a deadline for switching or waiting for a reset (default limit_max_s).
+    # Then ask the planner to continue. Those prompts are bounded like nudges,
     # so a stale notice on a stuck session cannot hold the round forever.
     limited = o.limited and t.limit_probes < cfg.max_nudges
     if limited and t.limited_since is None and o.now - t.last_nudge < cfg.limit_margin_s:
@@ -832,7 +832,7 @@ class Supervisor:
         self.planner_effort = planner_effort or str(sup.get("planner_effort", ""))
         self.preferred = self.planner, self.planner_model
         self.limits: dict[str, float] = {}
-        self.pending_handoff = False
+        self.pending_round: tuple[int, bool] | None = None
         self.prompt = prompt
         self.cfg, self.extra, self.herdr = cfg, tuple(extra), herdr or Herdr()
         self.t = Tracker()
@@ -906,7 +906,9 @@ class Supervisor:
             if kind == primary:
                 return kind, pinned
             models = table.get(kind, {}).get("planner")
-            if models and not re.search("fable|carbon-high|hydrogen", models[0], re.I) and shutil.which(kind):
+            if not models or re.search("fable|carbon-high|hydrogen", models[0], re.I):
+                continue
+            if shutil.which(kind):
                 return kind, loop_models.resolve(table, kind, "planner")
         return None
 
@@ -922,34 +924,8 @@ class Supervisor:
             raise RuntimeError("previous planner still present after quota handoff")
         self.audit_models(now)
         self.log_usage()
-        self.pending_handoff = True
-        self.resume_planner(now)
+        self.begin_round(self.t.round, resume=True)
         return True
-
-    def resume_planner(self, now: float) -> None:
-        while candidate := self.available_planner(now):
-            if (STATE / "STOP").exists() or read_sentinel(self.t.round):
-                self.pending_handoff = False
-                return
-            self.planner, self.planner_model = candidate
-            message = f"Round {self.t.round} quota handoff to {self.planner} ({self.planner_model})"
-            log(message)
-            news("watchdog", message)
-            old_tab = self.tab
-            try:
-                self.begin_round(self.t.round, resume=True)
-            except RuntimeError as exc:
-                if self.herdr.agent() is not None:
-                    self.pending_handoff = False  # never start over a possibly live planner
-                    raise
-                if self.tab != old_tab:
-                    self.herdr.close_tab(self.tab)
-                self.limits[self.planner] = now + max(self.cfg.limit_margin_s, 60)
-                news("issue", f"{self.planner} failed to launch during quota handoff")
-                log(f"planner launch failed: {exc}")
-                continue
-            self.pending_handoff = False
-            return
 
     def audit_models(self, now: float) -> None:
         """After a round: one dashboard issue when a loop session ran on a model no role lists.
@@ -993,10 +969,33 @@ class Supervisor:
             sys.exit(f"refusing: other planner sessions are working in {ROOT}: {others}")
 
     def begin_round(self, round_no: int, *, resume: bool = False) -> None:
+        now = time.time()
+        self.pending_round = None
+        while candidate := self.available_planner(now):
+            if resume and ((STATE / "STOP").exists() or read_sentinel(round_no)):
+                return
+            self.planner, self.planner_model = candidate
+            if resume or self.planner != self.preferred[0]:
+                message = f"Round {round_no} quota handoff to {self.planner} ({self.planner_model})"
+                log(message)
+                news("watchdog", message)
+            old_tab = self.tab
+            try:
+                self.launch_planner(round_no, resume)
+                return
+            except RuntimeError as exc:
+                if not self.limits or self.herdr.agent() is not None:
+                    raise  # never start over a possibly live planner
+                if self.tab != old_tab:
+                    self.herdr.close_tab(self.tab)
+                self.limits[self.planner] = now + max(self.cfg.limit_margin_s, 60)
+                news("issue", f"{self.planner} failed to launch during quota handoff")
+                log(f"planner launch failed: {exc}")
+        self.pending_round = round_no, resume
+
+    def launch_planner(self, round_no: int, resume: bool) -> None:
         if not resume:
             (STATE / "complete.json").unlink(missing_ok=True)
-            if (self.limits or self.planner != self.preferred[0]) and (available := self.available_planner(time.time())):
-                self.planner, self.planner_model = available
         self.session = str(uuid.uuid4())
         self.tab, pane = self.herdr.new_tab()
         self.activity, self.activity_marker = 0.0, None
@@ -1300,17 +1299,19 @@ class Supervisor:
         now = time.time()
         if self.wait is not None:
             return self.step_wait(now)
-        if self.pending_handoff:
+        if self.pending_round:
             if (STATE / "STOP").exists() or stop_requested(now):
                 self.halt("operator stop")
                 return False
-            self.resume_planner(now)
+            number, resume = self.pending_round
+            self.begin_round(number, resume=resume)
             return True
         self.refresh_progress(now)
         self.check_dead_lanes(now)
         action = decide(self.cfg, self.t, self.observe(now))
-        if action.kind == "wait" and action.cause == "planner-limit" and action.until and self.divert(now, action.until):
-            return True
+        if action.kind == "wait" and action.cause == "planner-limit" and action.until:
+            if self.divert(now, action.until):
+                return True
         if action.kind != "wait" or action.reason != self.print_last:
             log(f"round {self.t.round}: {action.kind} {action.reason}")
             if action.kind == "wait" and action.reason.startswith("usage limit"):

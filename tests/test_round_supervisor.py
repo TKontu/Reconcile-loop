@@ -678,6 +678,34 @@ class StateTests(unittest.TestCase):
         sup.herdr.close_tab.assert_not_called()
         sup.herdr.start.assert_not_called()
 
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_cold_restart_respects_all_limits_and_stop(self, clock):
+        sup = self.quota_planner({"agy": {"planner": "gemini"}, "codex": {"planner": "astra"}})
+        rs._dump(rs.STATE / "planner-limits.json", {"agy": T0 + 900, "codex": T0 + 700})
+        sup.pin_model()
+        sup.begin_round(5)
+        sup.herdr.start.assert_not_called()
+        clock.return_value = T0 + 710
+        sup.step()
+        self.assertEqual((sup.planner, sup.t.round), ("codex", 5))
+        sup.limits["codex"] = T0 + 800
+        sup.begin_round(6)
+        (rs.STATE / "STOP").touch()
+        self.assertFalse(sup.step())
+        sup.herdr.start.assert_called_once()
+
+    def test_adopting_an_old_session_does_not_authorize_its_model_for_new_rounds(self):
+        sup = self.quota_planner({"agy": {"planner": "gemini"}})
+        rs._dump(rs.STATE / "current.json", dict(round=4, tab="t", session="s", started=T0,
+                                                 planner="agy", model="retired"))
+        sup.herdr.agent.return_value = {"name": rs.AGENT, "cwd": str(rs.ROOT)}
+        self.assertTrue(sup.adopt())
+        sup.begin_round(5)
+        self.assertEqual(sup.herdr.start.call_args.kwargs["model"], "gemini")
+
+    def test_quota_notice_without_executor_order(self):
+        self.assertIn("At quota: agy", rs.harness_rules(MODELS, ["agy"]))
+
     def test_a_limit_is_waited_out_then_its_chooser_closed_and_the_planner_asked_on(self):
         sent, pressed = [], []
 
