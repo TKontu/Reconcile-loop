@@ -1489,6 +1489,26 @@ class HaltAllTests(unittest.TestCase):
                 self.assertEqual([c[3] for c in sent], ["w9:p1"])  # the round may finish
                 self.assertIn("after the current round", sent[0][4])
 
+    def test_operator_flags_take_precedence_over_a_pending_manager_request(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)), \
+                mock.patch.object(rs, "ROOT", Path(tmp)), mock.patch.object(rs, "tell_manager"), \
+                mock.patch.object(rs, "tell_halt"), contextlib.redirect_stdout(io.StringIO()):  # fmt: skip
+            state = Path(tmp)
+            (state / "loop-manager").mkdir()
+            with mock.patch.object(rs, "manager_dir", lambda root=None: state / "loop-manager"):
+                (state / "loop-manager" / "owner.json").write_text('{"pane": "w1:p2"}')
+                with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}):
+                    rs.main(["stop-after-round"])  # the manager plans a restart
+                self.assertTrue(rs.stopped_by_manager())
+                (state / "STOP").write_text("")  # then halt-all (or the operator's stop) arrives
+                self.assertFalse(rs.stopped_by_manager())
+                sup = rs.Supervisor(CFG, (), FakeHerdr([]))
+                sup.halt("operator stop")
+                self.assertEqual(json.loads((state / "HALT").read_text())["reason"], "operator stop")
+                with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}):
+                    rs.main(["stop"])  # a later manager stop does not overwrite it
+                self.assertEqual((state / "STOP").read_text(), "")
+
     def test_an_operator_stop_halt_tells_the_manager_not_to_clear_it(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rs, "STATE", Path(tmp)), \
                 mock.patch.object(rs, "tell_manager") as tell, contextlib.redirect_stdout(io.StringIO()):  # fmt: skip
@@ -1853,7 +1873,7 @@ class GoalTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.status = self.tmp / "status.json"
-        self.rows({"r1": {"state": "red", "owner": "me", "detail": "x"},
+        self.rows({"r1": {"state": "green", "owner": "me", "detail": "x"},
                    "r2": {"state": "red", "owner": "other", "detail": "y"}})  # fmt: skip
         self.goal = {"goal": {"repo": "me", "status": str(self.status), "file": "goal.toml"}}
         for name in ("STATE", "ROOT"):
@@ -1874,6 +1894,7 @@ class GoalTests(unittest.TestCase):
     def test_the_prompt_selects_only_owned_red_rows_and_is_unchanged_without_a_goal(self):
         prompt = rs.ROUND_PROMPT.format(round=1, script="s", lane_prefix="p-", lanes="l")
         self.assertEqual(rs.goal_rules(prompt, {}), prompt)
+        self.rows({"r1": {"state": "red", "owner": "me"}, "r2": {"state": "red", "owner": "other"}})
         goal = rs.goal_rules(prompt, self.goal)
         self.assertNotIn(rs.BACKLOG_STEP, goal)
         self.assertIn(rs.GOAL_STEP, goal)
@@ -1883,12 +1904,35 @@ class GoalTests(unittest.TestCase):
         self.status.unlink()
         self.assertIn("cannot be read", rs.goal_rules(prompt, self.goal))
 
-    def test_a_goal_wait_needs_a_goal_and_a_plain_wait(self):
-        self.assertEqual(self.complete(config={}), 2)
+    def test_a_goal_wait_needs_a_plain_wait_and_no_owned_red_row(self):
         self.assertEqual(self.complete(outcome="continue"), 2)
         self.assertEqual(self.complete(until="2030-01-01T08:00:00Z"), 2)
+        self.rows({"r1": {"state": "red", "owner": "me"}})
+        with contextlib.redirect_stderr(io.StringIO()) as err, mock.patch.object(rs, "CONFIG", self.goal):
+            (self.tmp / "current.json").write_text(json.dumps({"round": 7, "started": 1.0}))
+            (self.tmp / "HANDOFF.md").write_text(HANDOFF_OK)
+            self.assertEqual(rs.complete("wait", "r", lambda _c, _t: (0, ""), cause=rs.GOAL_CAUSE), 1)
+        self.assertIn("assign --row r1", err.getvalue())
+        self.assertIsNone(rs.read_sentinel(7))  # no baseline recorded
         self.status.unlink()
         self.assertEqual(self.complete(), 1)  # an unreadable status cannot be waited on
+
+    def test_without_a_goal_goal_blocked_is_an_ordinary_wait_cause(self):
+        self.assertEqual(self.complete(config={}), 0)
+        sentinel = rs.read_sentinel(7)
+        self.assertNotIn("goal", sentinel)
+        self.assertEqual(rs.decide(CFG, tracker(round=7), obs(60, sentinel=sentinel)).kind, "wait_requested")
+
+    def test_a_goal_wait_resets_the_no_advance_breaker_even_when_diagnosing(self):
+        t = tracker(main_at_start="a", no_advance=CFG.max_no_advance, diagnosing=True,
+                    last_cause="no-advance", repeats=1)  # fmt: skip
+        self.assertIsNone(rs.after_round(CFG, t, recycled=False, main_sha="a", waited=True, goal_wait=True))
+        self.assertEqual((t.no_advance, t.last_cause, t.repeats), (0, "", 0))
+        route = rs.between_rounds(CFG, t, rs.Action("next", "round complete: goal wait"), None)
+        self.assertEqual(route.kind, "next")
+        self.assertFalse(t.diagnosing)
+        plain = tracker(main_at_start="a", no_advance=CFG.max_no_advance - 1)
+        self.assertIsNotNone(rs.after_round(CFG, plain, recycled=False, main_sha="a"))  # unchanged
 
     def test_a_goal_wait_is_a_success_and_waits_for_its_rows_the_goal_file_or_a_ruling(self):
         self.assertEqual(self.complete(), 0)
@@ -1901,7 +1945,7 @@ class GoalTests(unittest.TestCase):
             sup = rs.Supervisor(CFG, (), FakeHerdr([]))
             sup.begin_round = begun.append
             self.assertTrue(sup.resume_wait(rs.time.time() + 10 * 86400))  # no time limit
-            self.rows({"r1": {"state": "red", "owner": "me", "detail": "x"},
+            self.rows({"r1": {"state": "green", "owner": "me", "detail": "x"},
                        "r2": {"state": "green", "owner": "other", "detail": "y"}})  # fmt: skip
             self.assertTrue(sup.step())
             self.assertEqual(begun, [])  # another repo's row changed

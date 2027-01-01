@@ -124,15 +124,16 @@ class InstallTests(unittest.TestCase):
         allow, deny = data["permissions"]["allow"], data["permissions"]["deny"]
         self.assertEqual(data["model"], "m")
         self.assertIn("Bash(python3 scripts/merge_guard.py:*)", allow)
-        self.assertIn("Bash(git push -u origin task/*)", allow)
+        self.assertIn("Bash(python3 scripts/push_branch.py)", allow)
+        self.assertFalse([rule for rule in allow if "git push" in rule])  # prefix rules pass refspecs
         self.assertEqual(deny[0], "Agent(model:fable)")
         self.assertIn("Bash(gh pr merge:*)", deny)
         self.assertNotIn(".claude/settings.json", self.lock()["files"])  # merged, not owned
-        allow.remove("Bash(git push origin task/*)")
+        allow.remove("Bash(python3 scripts/push_branch.py)")
         settings.write_text(json.dumps(data))
         self.commit("operator narrows the rules")
         self.assertNotIn("permissions:", self.install().stdout)
-        self.assertNotIn("git push origin task/*", settings.read_text())
+        self.assertNotIn("push_branch", settings.read_text())
 
     def test_codex_alone_brings_the_agent_files_its_skills_read(self):
         self.install("--codex")

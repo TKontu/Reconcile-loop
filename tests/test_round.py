@@ -852,6 +852,17 @@ class RoundTests(unittest.TestCase):
         self.assign("A3", "--repair", "A1")
         self.assertIn("two repair results", self.record("A3", ok=False).stderr)
 
+    def test_goal_repair_of_a_repair_counts_against_the_original(self):
+        self.goal()
+        self.assign("A1", "--row", "r1")
+        self.record("A1")
+        self.assign("A2", "--repair", "A1")
+        self.record("A2")
+        self.assign("A3", "--repair", "A2")
+        self.assertEqual(self.manifest()["assignments"]["A3"]["repair"], "A1")
+        self.record("A3")
+        self.assertIn("A1 has had two repair results", self.record("A3", ok=False).stderr)
+
     def test_unsafe_round_id_and_dirty_base_are_rejected(self):
         self.cli("init", "../outside", "--base", "main", ok=False)
         (self.repo / "README.md").write_text("dirty\n")

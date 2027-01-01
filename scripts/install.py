@@ -34,6 +34,7 @@ CORE = [
     ".agent/supervisor.md",
     "scripts/round.py",
     "scripts/merge_guard.py",
+    "scripts/push_branch.py",
     "templates/*",
     "examples/one-round.md",
 ]
@@ -42,7 +43,7 @@ COMPONENTS = {  # optional parts; the Codex skills read the agent files under .c
     "codex": [".agents/skills/*/SKILL.md", ".claude/agents/*.md"],
     "supervisor": ["scripts/round_supervisor.py", "scripts/lanes.py", "scripts/loop_models.py"],
 }
-SHIMMED = COMPONENTS["supervisor"] + ["scripts/merge_guard.py"]
+SHIMMED = COMPONENTS["supervisor"] + ["scripts/merge_guard.py", "scripts/push_branch.py"]
 SHIM = '''#!/usr/bin/env python3
 """Installed by Reconcile-loop install.py --shim: runs the shared copy against this project."""
 import os
@@ -59,13 +60,13 @@ if __name__ == "__main__":
 '''
 RENAMED = {".agent/LICENSE": "LICENSE"}
 # Claude Code permission rules for actions the pack already delegates to rounds (merge through the
-# guard, push the loop's own branches), so its approval layer does not ask the operator about them.
-# agy and Codex sessions start approval-free (loop_models.UNATTENDED) and have no such list here.
+# guard, push the loop's own branch through push_branch.py), so its approval layer does not ask the
+# operator about them. Raw `git push` gets no allow rule: Claude matches rules as prefixes, so any
+# pattern would also pass refspecs such as task/x:main. agy and Codex sessions start approval-free
+# (loop_models.UNATTENDED) and have no such list here.
 SETTINGS = ".claude/settings.json"
-LOOP_BRANCHES = ("task/", "reconcile/", "records/")
 DELEGATED = {
-    "allow": ["Bash(python3 scripts/merge_guard.py:*)"]
-    + [f"Bash(git push {flag}origin {prefix}*)" for prefix in LOOP_BRANCHES for flag in ("", "-u ")],
+    "allow": ["Bash(python3 scripts/merge_guard.py:*)", "Bash(python3 scripts/push_branch.py)"],
     "deny": ["Bash(gh pr merge:*)", "Bash(git push *--force*)", "Bash(git push * -f*)"],
 }
 IGNORED = [".agent-runs/", "HANDOFF.md", "*.pid", "*.sock"]

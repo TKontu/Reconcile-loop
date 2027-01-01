@@ -631,13 +631,20 @@ def after_round(
     main_sha: str,
     waited: bool = False,
     limited: bool = False,
+    goal_wait: bool = False,
 ) -> Action | None:
     """Circuit breaker between rounds: a frozen default branch or repeated recycles call for a
     diagnosing round, never a blind retry. An advance of the default branch resets every counter.
     A round that ended waiting on the main path (``complete --wake-on``) is not counted as a round
     without an advance: it chose to wait rather than fill the round. A round that met a usage limit
-    (``limited``) and did not advance is not counted at all: a limit says nothing about the work."""
+    (``limited``) and did not advance is not counted at all: a limit says nothing about the work.
+    A goal wait (``goal_wait``) is a success: it resets the no-advance count and the cause count,
+    even after a diagnosing round at the threshold."""
     advanced = bool(main_sha) and main_sha != t.main_at_start
+    if goal_wait:
+        t.no_advance, t.last_cause, t.repeats = 0, "", 0
+        t.recycles = t.recycles + 1 if recycled else 0
+        return None
     if limited and not advanced:
         return None
     t.no_advance = 0 if advanced else t.no_advance + (0 if waited else 1)
@@ -1275,11 +1282,8 @@ class Supervisor:
             _dump(path, {"labels": sorted(now_dead)})
 
     def halt(self, reason: str) -> None:
-        flags = [STATE / "STOP", STATE / "STOP_AFTER_ROUND"]
-        if reason.startswith("operator stop") and any(
-            f.is_file() and f.read_text().strip() == "manager" for f in flags
-        ):  # the manager's own stop, for a restart: not an operator halt
-            reason = reason.replace("operator", "manager", 1)
+        if reason.startswith("operator stop") and stopped_by_manager():
+            reason = reason.replace("operator", "manager", 1)  # a restart: not an operator halt
         _dump(STATE / "HALT", {"reason": reason, "round": self.t.round, "at": time.time()})
         log(f"HALT: {reason}")
         news("halt", reason)
@@ -1443,6 +1447,7 @@ class Supervisor:
             breaker = after_round(
                 self.cfg, self.t, recycled=action.kind == "recycle", main_sha=sha,
                 waited=wake is not None and action.kind == "next", limited=self.t.had_limit,
+                goal_wait=bool(wake and wake.get("goal")) and action.kind == "next",
             )  # fmt: skip
             route = between_rounds(self.cfg, self.t, action, breaker)
             if route.kind == "wait" and wake:
@@ -1491,6 +1496,12 @@ class Supervisor:
             finally:
                 if not (STATE / "HALT").exists():  # a halt has already told the manager
                     tell_manager("the supervisor run exited without a halt", self.herdr.run)
+
+
+def stopped_by_manager() -> bool:
+    """Only the manager's own stop flags are set (a restart); any operator flag takes precedence."""
+    flags = [f for f in (STATE / "STOP", STATE / "STOP_AFTER_ROUND") if f.is_file()]
+    return bool(flags) and all(f.read_text().strip() == "manager" for f in flags)
 
 
 def stop_requested(now: float | None = None) -> bool:
@@ -1986,11 +1997,9 @@ def complete(
     if wake_on and outcome == "halt":
         print("--wake-on applies to --outcome continue or wait", file=sys.stderr)
         return 2
-    if cause == GOAL_CAUSE and (outcome != "wait" or wake_on or until):
+    goal_wait = cause == GOAL_CAUSE and bool(CONFIG.get("goal"))  # else an ordinary wait cause
+    if goal_wait and (outcome != "wait" or wake_on or until):
         print(f"--cause {GOAL_CAUSE} is --outcome wait, without --until or --wake-on", file=sys.stderr)
-        return 2
-    if cause == GOAL_CAUSE and not CONFIG.get("goal"):
-        print(f"--cause {GOAL_CAUSE} needs a [goal] section in .agent/config.toml", file=sys.stderr)
         return 2
     try:
         wait_s = parse_duration(wake_after or WAKE_AFTER_DEFAULT)
@@ -2026,11 +2035,18 @@ def complete(
         )
         return 1
     payload = {"round": cur["round"], "outcome": outcome, "reason": reason, "at": time.time()}
-    if cause == GOAL_CAUSE:  # the next round starts when this changes (wake_reason)
+    if goal_wait:  # the next round starts when this changes (wake_reason)
         try:
+            goal = CONFIG["goal"]
+            rows = ledger.goal_rows(ledger.goal_section(CONFIG), ROOT)
+            red = sorted(k for k, r in rows.items() if r.get("owner") == goal["repo"] and r.get("state") == "red")
             payload["goal"] = goal_signature()
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             print(f"cannot read the goal status ({exc}); wait on another cause", file=sys.stderr)
+            return 1
+        if red:
+            print(f"this repo owns red rows ({', '.join(red)}): assign --row {red[0]} instead of a "
+                  "goal wait", file=sys.stderr)  # fmt: skip
             return 1
     if wake_on:
         payload["wake_on"] = wake_on
@@ -2346,7 +2362,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     # The manager's own stop (a restart) is marked as such; any other stop is an operator halt.
     by_manager = bool(_my_pane()) and manager_owner().get("pane") == _my_pane()
     flag = STATE / {"stop": "STOP", "stop-after-round": "STOP_AFTER_ROUND"}[args.cmd]
-    flag.write_text("manager\n" if by_manager else "")
+    if not by_manager:
+        flag.write_text("")
+    elif not flag.exists():  # a manager request never overwrites an operator one
+        flag.write_text("manager\n")
     if args.cmd == "stop" and not by_manager:
         tell_halt(ROOT)
     return 0

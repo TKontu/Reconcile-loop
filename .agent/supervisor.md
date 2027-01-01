@@ -229,13 +229,15 @@ goal wait, so it must be quick and read-only). Optional `file` names the goal de
   assignment of this round that is not merged or cancelled).
 - With neither, the round ends `complete --outcome wait --cause goal-blocked`: no new session
   starts until one of this repo's rows changes state or detail, the goal file changes, a ruling
-  arrives or an owed item closes. It counts as success, not as no progress.
+  arrives or an owed item closes. It counts as success, not as no progress, and resets the
+  no-advance count. `complete` refuses it while this repo owns a red row (assign `--row` instead).
 - Fix cap: `round.py record` refuses a third repair result for an assignment (every result after
-  its first, plus its repair assignments' results) unless `--ruling REF` names the ruling.
+  its first, plus its repair assignments' results) unless `--ruling REF` names the ruling. A
+  repair of a repair is recorded against the original assignment and counts there.
 - `note --kind open` also needs `--class epistemic|critical|goal`; anything else is decided as
   recommended and recorded with `--kind decision`.
 
-Without `[goal]` none of this applies.
+Without `[goal]` none of this applies, and `goal-blocked` is an ordinary wait cause.
 
 ## Running unattended
 
@@ -252,9 +254,11 @@ Check each item before a long `up`:
    example to merge into `.claude/settings.local.json`. Agents cannot add permission rules for
    themselves, and must not be asked to. The installer's Claude component adds to the tracked
    `.claude/settings.json` the rules for actions the pack already delegates, so they never reach
-   the operator as questions: `python3 scripts/merge_guard.py` and `git push [-u] origin` to the
-   loop's own `task/`, `reconcile/` and `records/` branches, with force pushes and raw
-   `gh pr merge` denied. A rule you delete stays deleted (`.agent/pack.lock` remembers it), and the
+   the operator as questions: `python3 scripts/merge_guard.py` and `python3 scripts/push_branch.py`,
+   which pushes only the current `task/`, `reconcile/` or `records/` branch to its namesake on
+   origin, takes no refspec and never forces. Raw `git push` gets no allow rule (Claude matches
+   rules as prefixes, so a pattern would also pass `task/x:main`); force pushes and raw
+   `gh pr merge` are denied. A rule you delete stays deleted (`.agent/pack.lock` remembers it), and the
    change is yours to merge, since the guard leaves `.claude/*` to you. agy and Codex sessions start
    approval-free (`UNATTENDED`) and have no per-project allow list here to write. `herdr pane run:*` is broad: it types any command into
    any pane, so allow it only where that is acceptable, or narrow it.

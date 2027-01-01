@@ -265,9 +265,12 @@ def assign(repo, root, manifest, args):
         "results": [],
     }
     if args.row or args.repair:
+        # A repair of a repair is recorded against the original assignment, so the fix cap
+        # counts every repair result of one piece of work together.
+        root_name = args.repair and (assignments[args.repair].get("repair") or args.repair)
         row = args.row or assignments[args.repair].get("row")
         assignments[args.assignment].update(
-            {k: v for k, v in (("row", row), ("repair", args.repair)) if v}
+            {k: v for k, v in (("row", row), ("repair", root_name)) if v}
         )
 
 
