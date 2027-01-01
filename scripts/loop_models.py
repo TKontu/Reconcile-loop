@@ -412,8 +412,10 @@ def command(
 
 # Only an actual terminal notice can replay a task. A test failure or discussion of limits cannot.
 QUOTA = re.compile(
-    r"^(?:error: |⚠\s*)?(?:you['’]ve (?:hit|reached) your [^\n]{0,60}limit|"
-    r"(?:(?:individual|third-party|weekly|5-hour) )?(?:quota (?:limit )?|usage limit )reached)\b",
+    r"^(?:error: |⚠\s*)?(?:you['’]ve (?:hit|reached) your "
+    r"(?:(?:google ai ultra|claude(?: code)?|codex|weekly|session|5-hour|usage|quota) )+limit|"
+    r"(?:5-hour )?(?:(?:individual|third-party|weekly) )?(?:quota (?:limit )?|usage limit )reached)"
+    r"(?=$|[.,:·∙]|\s+(?:resets?|try again)\b)",
     re.IGNORECASE,
 )
 
@@ -427,7 +429,8 @@ def dispatch(
         raise ModelError("supply a task starting with text")
     table = parse_table(config)
     sup = config.get("supervisor", {})
-    order = list(dict.fromkeys(sup.get("lane_harnesses") or table))
+    preferred = sup.get("lane_harnesses") or list(table)
+    order = list(dict.fromkeys((*preferred, *FALLBACKS)))
     if role == "review":
         if not builder:
             raise ModelError("review requires --builder HARNESS")

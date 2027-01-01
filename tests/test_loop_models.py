@@ -621,9 +621,19 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("gpt-6.1-terra", lines[1])
         self.assertTrue(all(line[-1].endswith("the task") for line in lines))
         self.assertNotIn("--dangerously-skip-permissions", lines[1])
-        for rc, text in [(1, "build failed"), (0, "tests cover quota limit reached")]:
+        for rc, text in [(1, "build failed"), (0, "tests cover quota limit reached"),
+                         (0, "You've reached your file size limit."), (0, "Quota limit reached tests passed")]:
             code, _, lines = self.dispatch([result([], rc, text, "")])
             self.assertEqual((code, len(lines)), (rc, 1))
+
+    def test_dispatch_uses_other_authorized_roles_after_preferences(self):
+        self.config["supervisor"]["lane_harnesses"] = ["agy"]
+        result = lm.subprocess.CompletedProcess
+        notice = "5-hour third-party usage limit reached. Switch to Gemini models. Resets in 57m"
+        _, _, lines = self.dispatch([result([], 0, notice, ""), result([], 0, "ok", "")])
+        self.assertEqual([line[0] for line in lines], ["agy", "codex"])
+        _, _, lines = self.dispatch([result([], 0, "ok", "")], "watch", unavailable={"agy"})
+        self.assertEqual(lines[0][0], "codex")
 
     def test_dispatch_skips_blocked_reviewers_and_cannot_use_consult_models(self):
         ok = lm.subprocess.CompletedProcess([], 0, "ok", "")
