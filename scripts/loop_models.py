@@ -3,7 +3,8 @@
 
 Optional add-on for round_supervisor.py and lanes.py; no phase depends on it. A CLI started without
 a model takes the user's own default, whatever that is at the time, so the loop names one at every
-launch. The table is ``[supervisor.models.<harness>]`` in .agent/config.toml:
+launch. The table is ``[supervisor.models.<harness>]`` in .agent/models.toml when present,
+otherwise in .agent/config.toml:
 
     [supervisor.models.claude]
     planner = "claude-opus-5-5"
@@ -38,7 +39,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(os.environ.get("ROUND_SUPERVISOR_ROOT", Path(__file__).resolve().parents[1]))
-HARNESSES = ("claude", "codex", "agy", "opencode")
+INTERACTIVE = ("claude", "codex", "agy")
+HARNESSES = (*INTERACTIVE, "opencode")
 ROLES = ("planner", "increment", "review", "watch")  # what the loop itself may launch
 CONSULT = "consult"
 CONSULT_AGENT = "fable-consult"
@@ -66,7 +68,7 @@ def parse_table(config: dict[str, Any]) -> Table:
         table[harness] = {}
         for role, value in roles.items():
             names = [value] if isinstance(value, str) else value
-            if role not in (*ROLES, CONSULT):
+            if role not in (*ROLES, "manager", CONSULT):
                 raise ModelError(f"{where}: unknown role {role!r}")
             if (
                 not isinstance(names, list)
@@ -77,7 +79,9 @@ def parse_table(config: dict[str, Any]) -> Table:
             if harness == "claude" and not all(n.startswith("claude-") for n in names):
                 raise ModelError(f"{where} {role}: use full ids (claude-...), aliases move")
             table[harness][role] = names
-        shared = set(table[harness].get(CONSULT, [])) & set(loop_models(table, harness))
+        shared = set(table[harness].get(CONSULT, [])) & set(
+            loop_models(table, harness) + table[harness].get("manager", [])
+        )
         if shared:
             raise ModelError(
                 f"{where}: {', '.join(sorted(shared))} is the consult model; no loop role"
@@ -85,14 +89,92 @@ def parse_table(config: dict[str, Any]) -> Table:
     return table
 
 
-def load_table(root: Path = ROOT) -> Table:
-    path = root / ".agent" / "config.toml"
+def manager_default(config: dict[str, Any], table: Table) -> tuple[str, str]:
+    sup = config.get("supervisor", {})
+    planner = sup.get("planner", "claude")
+    harness = sup.get("manager", planner)
+    if harness not in INTERACTIVE:
+        raise ModelError(f"manager must be one of {', '.join(INTERACTIVE)}")
+    if "manager" in table.get(harness, {}):
+        return harness, resolve(table, harness, "manager")
+    wanted = sup.get("planner_model", "") if harness == planner else ""
+    return harness, resolve(table, harness, "planner", wanted)
+
+
+def _with_defaults(config: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    """Replace the entire role table so a removed harness cannot return as a reviewer."""
+    sup = profile.get("supervisor")
+    keys = {"planner", "manager", "planner_effort", "lane_harnesses", "models"}
+    if set(profile) != {"supervisor"} or not isinstance(sup, dict) or set(sup) - keys:
+        raise ModelError("only model choices under [supervisor] are allowed")
+    planner, lanes = sup.get("planner"), sup.get("lane_harnesses")
+    if planner not in INTERACTIVE:
+        raise ModelError(f"planner must be one of {', '.join(INTERACTIVE)}")
+    if not isinstance(lanes, list) or not lanes or any(h not in HARNESSES for h in lanes):
+        raise ModelError("supply a nonempty lane_harnesses list of supported harnesses")
+    effort = sup.get("planner_effort", "default")
+    if not isinstance(effort, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", effort):
+        raise ModelError("invalid planner_effort")
+    base = parse_table(config)
+    table = parse_table(profile)
+    reserved = {m for roles in base.values() for m in roles.get(CONSULT, [])}
+    for harness, roles in table.items():
+        if harness not in INTERACTIVE and roles.keys() & {"manager", "planner"}:
+            raise ModelError(f"{harness} supports pinned models in lanes only")
+        if CONSULT in roles:
+            raise ModelError("consult settings belong in config.toml")
+        for names in roles.values():
+            for name in names:
+                # The round prompt can interpolate these IDs into a launcher command.
+                if not re.fullmatch(r"\w[\w.:/@+#-]*", name, re.ASCII):
+                    raise ModelError(f"invalid model id {name!r}")
+                if name in reserved or re.search(r"fable|carbon-high|hydrogen", name, re.I):
+                    raise ModelError(f"{name} cannot be a routine model")
+        if consult := base.get(harness, {}).get(CONSULT):
+            roles[CONSULT] = consult
+    resolve(table, planner, "planner")
+    for harness in lanes:
+        resolve(table, harness, "increment")
+    manager_default(profile, table)
+    original = config.get("supervisor", {})
+    controls = {k: v for k, v in original.items() if k not in keys and k != "planner_model"}
+    return {**config, "supervisor": {**controls, **sup, "models": table}}
+
+
+def _read_toml(path: Path) -> dict[str, Any] | None:
     try:
-        return parse_table(tomllib.loads(path.read_text(encoding="utf-8")))
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {}
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise ModelError(f"{path} cannot be read: {exc}") from exc
+        return None
+
+
+def load_config(root: Path, *, for_controls: bool = False) -> dict[str, Any]:
+    """Keep stop and status usable on invalid input, but never fall back to old models."""
+    path = root / ".agent" / "config.toml"
+    config = None
+    try:
+        config = _read_toml(path)
+        path = path.with_name("models.toml")
+        if path.is_symlink():
+            raise ModelError("expected a regular file")
+        profile = _read_toml(path)
+        if profile is None:
+            return config or {}
+        if config is None:
+            raise ModelError("missing .agent/config.toml")
+        return _with_defaults(config, profile)
+    except (OSError, ValueError) as exc:
+        if not for_controls:
+            raise ModelError(f"{path}: {exc}") from exc
+        settings = (config or {}).get("supervisor", {})
+        if not isinstance(settings, dict):
+            return {}
+        settings.pop("models", None)
+        return config or {}
+
+
+def load_table(root: Path = ROOT) -> Table:
+    return parse_table(load_config(root))
 
 
 def loop_models(table: Table, harness: str) -> list[str]:
@@ -152,9 +234,12 @@ def launch_args(table: Table, harness: str, model: str, role: str = "increment")
     if harness != "claude":
         return ["--model" if harness == "agy" else "-m", model]
     args = ["--model", model]
-    if allowed := loop_models(table, harness):
+    allowed = loop_models(table, harness)
+    if role == "manager" and model not in allowed:
+        allowed.append(model)
+    if allowed:
         deny = [f"Agent({CONSULT_AGENT})"]
-        if role == "planner" and (consult := table[harness].get(CONSULT)):
+        if role in ("planner", "manager") and (consult := table[harness].get(CONSULT)):
             allowed += consult  # else the consult agent would silently run on the planner's model
             deny = [
                 f"Agent(model:{m})" for name in consult for m in (name.split("-")[1], f"{name}*")
@@ -313,7 +398,7 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
     if not table:
         return []
     lines = [
-        "- Models by role ([supervisor.models] in .agent/config.toml). Name one in every lane",
+        "- Models by role (effective table from scripts/loop_models.py show). Name one in every lane",
         "  launch and in every Agent call whose agent type does not pin its own; the first is the",
         "  default.",
         "  increment: implementation and fixes; review: reviews (increment if unset). watch: CI",
@@ -329,7 +414,7 @@ def prompt_rules(table: Table, python: str = "python3") -> list[str]:
             "  the project downstream. Record which case and why in one line. If its limit is",
             "  out, use the default model instead of waiting.",
         ]
-    if any(reviewer(table, h)[0] != h for h in table):
+    if any(reviewer(table, h)[0] != h for h in table if table[h].get("increment")):
         lines += [
             "  Cross-model review: review each lane's work on another harness than the one that",
             f"  built it ({python} scripts/loop_models.py reviewer <builder harness> names it).",
@@ -552,6 +637,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("show", help="print the table")
+    manager = sub.add_parser("manager", help="print the manager harness and model")
+    manager.add_argument("--launch", action="store_true", help="open the interactive CLI on that model")
     run_p = sub.add_parser("run", help="start a CLI pinned to the role's model")
     run_p.add_argument("harness", choices=HARNESSES)
     run_p.add_argument("--role", choices=ROLES, default="increment")
@@ -567,6 +654,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if passed and args.action != "run":
         parser.error("only `run` takes arguments after --")
     try:
+        if args.action == "manager":
+            config = load_config(ROOT)
+            table = parse_table(config)
+            harness, model = manager_default(config, table)
+            if args.launch:
+                os.execvp(harness, [harness, *launch_args(table, harness, model, "manager")])
+            print(harness, model)
+            return 0
         table = load_table()
         if args.action == "show":
             for harness, roles in table.items():

@@ -87,6 +87,9 @@ starts the next. A watchdog nudges or replaces a stuck round, turns repeated fai
 round, reports which have finished or died, and releases finished lanes' tabs and worktrees by rule.
 [`scripts/loop_models.py`](.agent/supervisor.md#models) holds one table of models per role: the
 supervisor and the lanes refuse to start on a model it does not list, or on none.
+An explicit [model change request](.agent/commands/loop-manager.md#changing-model-defaults)
+lets the manager prepare a reviewed update to `.agent/models.toml` for normal integration.
+The planner can merge it under the usual project policy while project settings remain protected.
 Nothing else depends on these three; leave them out to keep driving rounds by hand.
 
 ## Companion tools

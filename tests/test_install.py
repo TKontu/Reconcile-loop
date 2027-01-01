@@ -166,6 +166,13 @@ class InstallTests(unittest.TestCase):
         shown = run("loop_models.py", "show")  # the project's table, not the pack's
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn("claude planner: claude-opus-5-5", shown.stdout)
+        (self.repo / ".agent/models.toml").write_text(
+            '[supervisor]\nplanner = "codex"\nlane_harnesses = ["codex"]\n'
+            '[supervisor.models.codex]\nplanner = "gpt-plan"\nincrement = "gpt-build"\n'
+        )
+        self.assertEqual(run("loop_models.py", "manager").stdout.strip(), "codex gpt-plan")
+        self.assertEqual(run("loop_models.py", "reviewer", "codex").stdout.strip(), "codex gpt-build")
+        self.assertNotIn("claude", run("loop_models.py", "show").stdout)
         guarded = run("merge_guard.py", "1", "--head", "a" * 40)  # reads the project's policy
         self.assertEqual(guarded.returncode, 1)
         self.assertIn("method must be one of", guarded.stderr)

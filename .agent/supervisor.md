@@ -233,14 +233,40 @@ Check each item before a long `up`:
 
 ## Models
 
-A CLI started without a model takes the user's own default, whatever it is that day. The loop
-therefore names a model at every launch, from one table in `.agent/config.toml`
-(`[supervisor.models.<harness>]`, example in `.agent/config.example.toml`):
+Every launch names a model. By default the table lives in `.agent/config.toml`. For
+[operator-directed changes](commands/loop-manager.md#changing-model-defaults), a tracked
+`.agent/models.toml` replaces the active harnesses, role lists, planner (including any
+`planner_model` pin), effort and lane order. Removing it restores the original defaults.
+Here is a Codex-only example.
+
+```toml
+[supervisor]
+planner = "codex"
+planner_effort = "medium"
+lane_harnesses = ["codex"]
+
+[supervisor.models.codex]
+planner = "gpt-6.3-astra"
+increment = "gpt-6.1-terra"
+review = "gpt-6.3-astra"
+watch = "gpt-6.1-terra"
+```
+
+Specify a planner and at least one lane harness. Give each builder an increment model. The first
+ID in each list is the default. Claude, agy and Codex support interactive roles. OpenCode supports
+lanes (`provider/model#variant`). Consultation settings, permissions and launch commands stay in
+the protected config. Invalid model files block launches.
+
+Set `manager` under `[supervisor]` to select its harness and under that harness's model table to
+override its planner model. `python3 scripts/loop_models.py manager` prints the choice. Add
+`--launch` to open a pinned interactive session, then invoke the loop-manager helper there.
 
 | Role | Used for |
 |---|---|
+| `manager` | interactive loop manager, defaults to the planner |
 | `planner` | the round's orchestrator, every round including diagnosing ones |
-| `increment` | executor lanes, fixes, reviews |
+| `increment` | executor lanes and fixes |
+| `review` | independent reviews, defaults to increment |
 | `watch` | CI polling, lookups, small chores |
 | `consult` | one deliberate question when the loop is badly stuck or a critical question is open; never a round, a lane, a review or anything scheduled |
 

@@ -50,6 +50,17 @@ class FakeGh:
 
 
 class GuardTests(unittest.TestCase):
+    def test_model_file_uses_normal_merge_but_config_and_project_locks_still_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = mg.load_policy(root)
+            model = ".agent/models.toml"
+            self.assertEqual(self.guard(FakeGh([model]), policy=policy), 0)
+            self.assertEqual(self.guard(FakeGh([model, ".agent/config.toml"]), policy=policy), 1)
+            (root / ".agent").mkdir()
+            (root / ".agent/config.toml").write_text('[merge_guard]\noperator_paths = [".agent"]')
+            self.assertEqual(self.guard(FakeGh([model]), policy=mg.load_policy(root)), 1)
+
     def guard(self, gh, head=HEAD, policy=POLICY):
         return mg.guard(7, head, run=gh, policy=policy)
 

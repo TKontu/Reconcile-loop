@@ -47,7 +47,6 @@ import sys
 import termios
 import textwrap
 import time
-import tomllib
 import tty
 import urllib.request
 import uuid
@@ -63,11 +62,7 @@ STATE = ROOT / ".agent-runs" / "supervisor"  # .agent-runs/ is already gitignore
 
 
 def project_config(root: Path = ROOT) -> dict[str, Any]:
-    """`.agent/config.toml`, or {} when absent or unreadable (defaults apply)."""
-    try:
-        return tomllib.loads((root / ".agent" / "config.toml").read_text())
-    except (OSError, tomllib.TOMLDecodeError):
-        return {}
+    return loop_models.load_config(root, for_controls=True)
 
 
 def _load(name: str) -> Any:
@@ -138,7 +133,7 @@ BRANCH = CONFIG.get("project", {}).get("default_branch", "main")
 # Unattended sessions cannot answer approval dialogs; `auto` lets the round run. Set
 # [supervisor] permission_mode in .agent/config.toml to choose another mode.
 PERMISSION_MODE = str(CONFIG.get("supervisor", {}).get("permission_mode") or "auto")
-PLANNER_KINDS = ("claude", "codex", "opencode", "agy")
+PLANNER_KINDS = loop_models.HARNESSES  # preserve legacy planner CLI choices
 
 
 def planner_arguments(
@@ -1910,6 +1905,9 @@ def manager_take(herdr: Herdr | None = None, old_pane: str = "", now: float | No
     age = f"written {int((now - handoff.stat().st_mtime) // 60)} min ago" if handoff.is_file() else "none yet"
     print(f"you manage this loop (pane {me})" + (f", taken over from {prev}" if prev and prev != me else ""))
     print(f"manager handoff: {handoff} ({age})")
+    # Shimmed projects may still have older local instructions.
+    procedure = Path(__file__).resolve().parents[1] / ".agent/commands/loop-manager.md"
+    print(f"Operator-directed .agent/models.toml changes: {procedure} (Changing model defaults)")
     print("supervisor run:", "alive" if _held(STATE / "lock") else "not running")
     return status()
 

@@ -61,6 +61,21 @@ Hand over with [manager-handoff](manager-handoff.md); it is separate from the lo
   (`--match-head-commit`), then pull that repo's local checkout and post a `result` note that closes
   the `open` one. Write the delegation down in your handoff.
 
+## Changing model defaults
+
+Only an explicit operator instruction authorizes this exception. Respect its scope and duration.
+The operator need only give the instruction unless project policy reserves the merge to them.
+
+1. Check ownership and coordinate with the planner. Record the requested projects, roles and
+   values. For permanent changes, prepare an isolated PR touching only
+   [`.agent/models.toml`](../supervisor.md#models) or pass the ruling to the planner.
+2. Verify the complete diff against the instruction, preserving other defaults and fallbacks.
+   Use `python3 scripts/loop_models.py` with `show`, `manager` and `reviewer HARNESS` for each builder.
+3. Follow [normal integration](merge-round.md) with required gates, independent review and the
+   merge guard at the reviewed head. Never self-merge. Send evidence to the planner if it owns merges.
+4. Recheck defaults on the merged branch. Report live settings separately. Existing supervisors
+   keep their startup settings. Follow restart authority and leave carried lanes alone.
+
 ## Standing watch
 
 When the operator asks you to keep the loop running, write the watch down in your handoff. It is
@@ -127,10 +142,10 @@ If the operator says not to record something, write nothing anywhere.
 
 ## Consulting the strongest model
 
-This session runs on the planner's model. The `fable-consult` agent is the one deliberate way to the
-`consult` model, for two cases only: the loop or a task is badly stuck and a normal diagnosis on the
-default model has already failed; or an epistemic or critical open question affects much of the project
-downstream. Ask one bounded question, state which case it is, and put its one-line reason in the
+The manager defaults to the planner's model unless configured separately. The `fable-consult`
+agent is the only route to the `consult` model. Use it for a badly stuck task after diagnosis on
+the default model failed, or for an epistemic or critical question with broad downstream impact.
+Ask one bounded question, state which case it is, and put its one-line reason in the
 project's record. It is advisory: pass the outcome to the loop as a ruling. Never schedule it, and if
 its limit is out use the default model instead of waiting. A `Models outside the table` issue on the
 dashboard means a loop session ran on something else: find the launch that did not name its model.

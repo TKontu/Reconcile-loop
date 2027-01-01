@@ -90,6 +90,134 @@ class ResolveTests(unittest.TestCase):
                 lm.load_table(Path(tmp))
 
 
+class ModelFileTests(unittest.TestCase):
+    profile = """[supervisor]
+planner = "codex"
+planner_effort = "medium"
+lane_harnesses = ["codex"]
+[supervisor.models.codex]
+planner = "gpt-plan"
+increment = "gpt-build"
+review = "gpt-review"
+watch = "gpt-watch"
+"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        agent = self.root / ".agent"
+        agent.mkdir()
+        (agent / "config.toml").write_text(
+            '[supervisor]\nplanner = "agy"\nplanner_model = "old"\nlane_harnesses = ["agy"]\n'
+            '[supervisor.models.agy]\nplanner = "old"\nincrement = "old"\nconsult = "special"\n'
+        )
+        self.path = agent / "models.toml"
+        self.path.write_text(self.profile)
+
+    def test_codex_only_replaces_old_harnesses_for_lanes_and_review(self):
+        table = lm.load_table(self.root)
+        self.assertEqual(list(table), ["codex"])
+        self.assertEqual(lm.resolve(table, "codex", "increment"), "gpt-build")
+        self.assertEqual(lm.reviewer(table, "codex"), ("codex", "gpt-review"))
+        with self.assertRaises(lm.ModelError):
+            lm.resolve(table, "agy", "increment")
+
+    def test_manager_inherits_planner_unless_given_its_own_model(self):
+        with mock.patch.object(lm, "ROOT", self.root), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(lm.main(["manager"]), 0)
+            self.assertEqual(out.getvalue().strip(), "codex gpt-plan")
+            self.path.write_text(self.profile + 'manager = "gpt-manage"\n')
+            with mock.patch.object(lm.os, "execvp", side_effect=SystemExit) as launch:
+                with self.assertRaises(SystemExit):
+                    lm.main(["manager", "--launch"])
+                launch.assert_called_once_with("codex", ["codex", "-m", "gpt-manage"])
+        self.assertNotIn("gpt-manage", lm.loop_models(lm.load_table(self.root), "codex"))
+
+    def test_invalid_or_out_of_scope_settings_refuse_instead_of_falling_back(self):
+        for text in (
+            "", "[broken", self.profile + '[merge_guard]\nallow_pending = true',
+            self.profile + '[supervisor.harness_commands]\ncodex = "other"',
+            self.profile.replace("[supervisor]", '[supervisor]\npermission_mode = "other"'),
+            self.profile + 'consult = "new"', self.profile + 'manager = "special"',
+            self.profile.replace("gpt-build", "claude-fable-5-2"),
+            self.profile.replace("gpt-build", "gemini-4-carbon-high"),
+            self.profile.replace("gpt-build", "x; echo unsafe"),
+            self.profile.replace('["codex"]', '["agy"]'),
+            self.profile.replace('planner = "codex"', 'planner = "agy"'),
+            self.profile.replace("codex", "opencode"),
+            self.profile.replace("[supervisor]", '[supervisor]\nmanager = "opencode"')
+            + '[supervisor.models.opencode]\nmanager = "vendor/manager"\n',
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(lm.ModelError, "models.toml"):
+                self.path.write_text(text)
+                lm.load_table(self.root)
+
+    def test_manager_can_use_a_separate_harness_without_becoming_a_reviewer(self):
+        self.path.write_text(
+            self.profile.replace("[supervisor]", '[supervisor]\nmanager = "agy"')
+            + '[supervisor.models.agy]\nmanager = "gem-manage"\n'
+        )
+        config = lm.load_config(self.root)
+        table = lm.parse_table(config)
+        self.assertEqual(lm.manager_default(config, table), ("agy", "gem-manage"))
+        self.assertEqual(table["agy"]["consult"], ["special"])
+        self.assertEqual(lm.reviewer(table, "codex"), ("codex", "gpt-review"))
+
+    def test_manager_only_claude_still_pins_the_manager_and_denies_routine_consult_use(self):
+        table = {"claude": {"manager": ["claude-manager"], "consult": ["claude-fable-5-2"]}}
+        flags = lm.launch_args(table, "claude", "claude-manager", "manager")
+        self.assertIn("--settings", flags)
+        settings = json.loads(flags[flags.index("--settings") + 1])
+        self.assertIn("Agent(model:fable)", settings["permissions"]["deny"])
+        self.assertIn("claude-manager", settings["availableModels"])
+
+    def test_existing_and_separate_tables_launch_each_harness_the_same_way(self):
+        cases = {
+            "claude": ("claude-opus-5-5", "--model", ["-p"]),
+            "agy": ("gemini-4-neon-high", "--model", ["-p"]),
+            "codex": ("gpt-plan", "-m", ["exec"]),
+        }
+        for harness, (model, flag, args) in cases.items():
+            with self.subTest(harness=harness):
+                settings = (
+                    f'[supervisor]\nplanner = "{harness}"\nlane_harnesses = ["{harness}"]\n'
+                    f'[supervisor.models.{harness}]\nplanner = "{model}"\n'
+                    f'increment = ["{model}", "{model}-alt"]\nwatch = "{model}"\n'
+                )
+                self.path.unlink(missing_ok=True)
+                self.path.with_name("config.toml").write_text(settings)
+                legacy = lm.load_table(self.root)
+                self.path.write_text(settings)
+                active = lm.load_table(self.root)
+                self.assertEqual(active, legacy)
+                self.assertEqual(lm.manager_default(lm.load_config(self.root), active), (harness, model))
+                self.assertEqual(lm.launch_args(active, harness, model, "manager")[:2], [flag, model])
+                for role in ("increment", "watch", "review"):
+                    cmd = lm.command(active, harness, role, "", args)
+                    self.assertEqual(cmd, lm.command(legacy, harness, role, "", args))
+                    self.assertEqual(cmd[cmd.index(flag) + 1], model)
+                self.assertEqual(lm.reviewer(active, harness), (harness, model))
+
+    def test_mixed_harness_order_and_independent_review_survive_a_manager_change(self):
+        self.path.write_text(
+            '[supervisor]\nplanner = "claude"\nmanager = "agy"\n'
+            'lane_harnesses = ["agy", "opencode"]\n'
+            '[supervisor.models.claude]\nplanner = "claude-opus-5-5"\n'
+            '[supervisor.models.agy]\nmanager = "gem-manage"\nincrement = "gem-build"\nreview = "gem-review"\n'
+            '[supervisor.models.opencode]\nincrement = "vendor/build#fast"\n'
+        )
+        config = lm.load_config(self.root)
+        table = lm.parse_table(config)
+        self.assertEqual(config["supervisor"]["lane_harnesses"], ["agy", "opencode"])
+        self.assertEqual(lm.manager_default(config, table), ("agy", "gem-manage"))
+        self.assertEqual(lm.reviewer(table, "agy"), ("opencode", "vendor/build#fast"))
+        self.assertEqual(lm.command(table, "opencode", "increment", "", ["run", "--auto"]),
+                         ["opencode", "run", "-m", "vendor/build#fast", "--auto"])
+        self.assertEqual(lm.reviewer(table, "opencode"), ("agy", "gem-review"))
+        self.assertIn("--settings", lm.command(table, "agy", "review", "", ["-p"]))
+
+
 class LaunchTests(unittest.TestCase):
     def test_claude_sessions_cannot_reach_the_consult_model(self):
         args = lm.launch_args(TABLE, "claude", "claude-opus-5-5")
