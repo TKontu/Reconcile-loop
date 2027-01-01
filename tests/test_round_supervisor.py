@@ -587,6 +587,36 @@ class StateTests(unittest.TestCase):
         return sup
 
     @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_fallback_planner_gets_its_own_effort_and_early_exit_tries_next(self, clock):
+        sup = self.quota_planner({"agy": "default", "codex": "default", "claude": "default"})
+        sup.planner_effort = "medium"
+        self.assertTrue(sup.step())
+        self.assertEqual(sup.herdr.start.call_args.kwargs["effort"], "low")
+        clock.return_value += 61
+        sup.observe.return_value = obs(661, status=None)
+        self.assertTrue(sup.step())
+        self.assertEqual((sup.planner, sup.t.round), ("claude", 4))
+        self.assertEqual(sup.herdr.start.call_args.kwargs["effort"], "")
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_last_fallback_vanishes_on_second_poll_and_waits_in_same_round(self, clock):
+        sup = self.quota_planner({"agy": "default", "codex": "default"})
+        sup.release_lanes = mock.Mock()
+        self.assertTrue(sup.step())
+        clock.return_value += 75
+        sup.observe.return_value = obs(675)
+        self.assertTrue(sup.step())
+        clock.return_value += 65
+        sup.observe.return_value = obs(740, status=None)
+        self.assertTrue(sup.step())
+        self.assertEqual(sup.pending_round, (4, True))
+        sup.release_lanes.assert_not_called()
+        clock.return_value += CFG.limit_margin_s + 1
+        self.assertTrue(sup.step())
+        self.assertIsNone(sup.pending_round)
+        self.assertEqual((sup.t.round, sup.t.main_at_start), (4, "before"))
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
     def test_quota_switch_continues_same_round_on_authorized_planner(self, clock):
         sup = self.quota_planner({"agy": {"planner": "gemini", "increment": "neon"},
                                   "codex": {"planner": "astra", "increment": "sol"},

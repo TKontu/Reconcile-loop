@@ -412,7 +412,7 @@ def start(
                 perms = models.review_args(models.review_allow(root))
             else:
                 perms = models.unattended_args(agent, mode)
-            agent_args = [*perms, *models.launch_args(table, agent, model)]
+            agent_args = [*perms, *models.launch_args(table, agent, model, role)]
     except models.ModelError as exc:
         raise LaneError(str(exc)) from exc
     if herdr:

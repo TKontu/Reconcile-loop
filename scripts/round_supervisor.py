@@ -134,7 +134,7 @@ BRANCH = CONFIG.get("project", {}).get("default_branch", "main")
 # [supervisor] permission_mode in .agent/config.toml to choose another mode.
 PERMISSION_MODE = str(CONFIG.get("supervisor", {}).get("permission_mode") or "auto")
 PLANNER_KINDS = loop_models.HARNESSES  # preserve legacy planner CLI choices
-FALLBACKS = ("codex", "claude", "agy")  # OpenCode remains an explicit choice
+FALLBACKS = loop_models.FALLBACKS
 
 
 def planner_arguments(
@@ -833,6 +833,7 @@ class Supervisor:
         self.preferred = self.planner, self.planner_model
         self.limits: dict[str, float] = {}
         self.pending_round: tuple[int, bool] | None = None
+        self.startup_polls = 0
         self.prompt = prompt
         self.cfg, self.extra, self.herdr = cfg, tuple(extra), herdr or Herdr()
         self.t = Tracker()
@@ -912,12 +913,12 @@ class Supervisor:
                 return kind, loop_models.resolve(table, kind, "planner")
         return None
 
-    def divert(self, now: float, until: float) -> bool:
+    def divert(self, now: float, until: float, *, gone: bool = False) -> bool:
         """Continue the interrupted round without ending the round or touching its lanes."""
         if self.limits.get(self.planner) != until:
             self.limits[self.planner] = until
             _dump(STATE / "planner-limits.json", self.limits)
-        if not self.available_planner(now) or stop_requested(now) or read_sentinel(self.t.round):
+        if (not gone and not self.available_planner(now)) or stop_requested(now) or read_sentinel(self.t.round):
             return False
         self.end_session()
         if self.herdr.agent() is not None:
@@ -982,6 +983,7 @@ class Supervisor:
             old_tab = self.tab
             try:
                 self.launch_planner(round_no, resume)
+                self.startup_polls = 2 if self.planner != self.preferred[0] else 0
                 return
             except RuntimeError as exc:
                 if not self.limits or self.herdr.agent() is not None:
@@ -1029,7 +1031,9 @@ class Supervisor:
                 (*(self.extra if primary else ()), *pinned),
                 planner=self.planner,
                 model=self.planner_model,
-                effort=self.planner_effort if primary else "",
+                effort=(self.planner_effort if primary else "") or (
+                    "low" if self.planner == "codex" and self.planner_model == loop_models.DEFAULTS["codex"][0] else ""
+                ),
             )
         text = self.prompt.format(
             round=round_no, script=entry(SCRIPT), lane_prefix=LANE_PREFIX, lanes=entry("lanes.py")
@@ -1308,7 +1312,14 @@ class Supervisor:
             return True
         self.refresh_progress(now)
         self.check_dead_lanes(now)
-        action = decide(self.cfg, self.t, self.observe(now))
+        observation = self.observe(now)
+        action = decide(self.cfg, self.t, observation)
+        if self.startup_polls:
+            self.startup_polls -= 1
+            # A fallback CLI can accept the prompt then exit before doing any work.
+            if action.kind == "recycle" and observation.status is None:
+                if self.divert(now, now + max(self.cfg.limit_margin_s, 60), gone=True):
+                    return True
         if action.kind == "wait" and action.cause == "planner-limit" and action.until:
             if self.divert(now, action.until):
                 return True
