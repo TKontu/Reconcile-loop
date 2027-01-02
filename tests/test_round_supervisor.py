@@ -1047,6 +1047,22 @@ class StateTests(unittest.TestCase):
             self.assertTrue(sup.wait_until(route))
 
 
+    def test_a_cause_wait_without_a_wake_path_ends_on_a_new_ruling(self):
+        sup = rs.Supervisor(rs.with_overrides(CFG, ["poll_s=0"]), (), FakeHerdr([]))
+        now = rs.time.time()
+        route = rs.Action("wait", "r", cause="sibling-blocked", until=now + 3600)
+        slept = []
+
+        def sleep(_s):
+            if slept:
+                raise AssertionError("still waiting after the ruling")
+            slept.append(1)
+            rs.news("ruling", "add the owner row", "R-9")
+
+        with mock.patch.object(rs.time, "sleep", side_effect=sleep):
+            self.assertTrue(sup.wait_until(route))
+        self.assertEqual(slept, [1])
+
 class HerdrTests(unittest.TestCase):
     def test_ending_a_round_closes_only_its_own_tab(self):
         herdr = FakeHerdr([{"name": rs.LANE_PREFIX + "task1", "agent": "claude", "tab_id": "t11"}])

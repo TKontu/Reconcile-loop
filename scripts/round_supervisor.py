@@ -1310,7 +1310,9 @@ class Supervisor:
         mins = max(0, int((until - time.time()) // 60))
         log(f"wait {mins} min for {route.cause}: {route.reason}")
         news("watchdog", f"Waiting {mins} min for {route.cause}, then diagnosing again"[:NOTE_MAX])
-        wake = route.wake
+        # A cause wait with no wake path still ends on a new ruling or a closed item: an operator
+        # answer must not sit unread for the rest of a long wait.
+        wake = route.wake or {"path": "", "until": until, "since": time.time()}
         _dump(STATE / "wait.json", {"round": self.t.round, "until": until, "cause": route.cause,
                                     "reason": route.reason, "wake": wake})  # fmt: skip
         while time.time() < until:
