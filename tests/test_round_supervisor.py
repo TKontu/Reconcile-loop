@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import sys
 import tempfile
 import types
@@ -1386,6 +1387,17 @@ class RepoNameTests(unittest.TestCase):
     def test_harness_rules_are_absent_without_the_key(self):
         self.assertEqual(rs.harness_rules({}), "")
         self.assertEqual(rs.harness_rules({"supervisor": {}}), "")
+
+    def test_codex_executor_template_pins_sol_high(self):
+        template = 'codex exec -m {model} --approve-for-me -C {worktree} "{task}"'
+        sup = {"lane_harnesses": ["codex"], "models": {"codex": "default"},
+               "harness_commands": {"codex": template}}
+        rules = rs.harness_rules({"supervisor": sup})
+        self.assertEqual(shlex.split(rules.split("  codex: ")[-1]),
+                         ["codex", "exec", "-m", "gpt-6.2-sol", "-c",
+                          'model_reasoning_effort="high"', "--approve-for-me", "-C", "{worktree}", "{task}"])
+        sup["models"]["codex"] = {"increment": "gpt-6.1-terra"}
+        self.assertIn(template.replace("{model}", "gpt-6.1-terra"), rs.harness_rules({"supervisor": sup}))
 
     def test_harness_rules_order_fallback_handoff_and_cwd(self):
         cfg = {
