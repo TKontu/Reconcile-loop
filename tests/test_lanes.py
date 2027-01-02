@@ -234,13 +234,15 @@ class StartTests(LaneTestCase):
             'increment = ["claude-opus-5-5", "claude-sonnet-5-5"]\nwatch = "claude-haiku-5-5"\n'
         )
 
-    def test_watch_lane_pins_low_effort(self):
+    def test_sol_lanes_pin_effort_by_role(self):
         (self.root / ".agent").mkdir()
         (self.root / ".agent/config.toml").write_text('[supervisor.models]\ncodex = "default"\n')
-        self.start(cmd=None, agent="codex", role="watch")
-        started = next(c for c in self.world.calls if c[1:3] == ["agent", "start"])
-        self.assertIn("gpt-6.2-sol", started)
-        self.assertIn('model_reasoning_effort="low"', started)
+        for role, effort in (("watch", "low"), ("increment", "high")):
+            self.world.calls.clear()
+            self.start(cmd=None, agent="codex", role=role, lane=role)
+            started = next(c for c in self.world.calls if c[1:3] == ["agent", "start"])
+            self.assertIn("gpt-6.2-sol", started)
+            self.assertIn(f'model_reasoning_effort="{effort}"', started)
 
     def test_an_agent_lane_names_the_model_of_its_role(self):
         self.table()

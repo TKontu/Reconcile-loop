@@ -64,7 +64,7 @@ operator_paths = []   # extra locked paths; .agent/config.toml, .claude/* and th
 # [supervisor.models]               # enable only authorized harnesses (see supervisor.md)
 # claude = "default"                # Opus 5.5, Haiku for watches
 # agy = "default"                   # Neon medium, Helium low for watches
-# codex = "default"                 # Astra low for planning, Terra for execution, Sol low for watches
+# codex = "default"                 # Astra low for planning, Sol high for execution, Sol low for watches
 #
 # To customize one harness, replace its entry above with a table like this one.
 # [supervisor.models.claude]

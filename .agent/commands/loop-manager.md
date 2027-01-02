@@ -76,11 +76,25 @@ Hand over with [manager-handoff](manager-handoff.md); it is separate from the lo
 Only an explicit operator instruction authorizes this exception. Respect its scope and duration.
 The operator need only give the instruction unless project policy reserves the merge to them.
 
+Distinguish preference, temporary unavailability and exclusivity before editing a profile.
+
+- **Preference.** “Use Claude” or “switch to Opus” sets the requested roles first. Preserve
+  every authorized fallback and independent review. Add a provider only with authorization.
+- **Temporary exclusion.** A quota notice uses the supervisor's existing reset window. Keep
+  the tracked table intact. For an operator pause, record the affected roles and the end time
+  or release condition in the ruling and handoff. Respect it on new dispatches and restarts.
+- **Exclusivity.** Remove a provider or restrict a role to one harness only when the operator
+  explicitly asks for that restriction. Record the scope and the loss of failover. Do not copy
+  a project's exclusive choice into a new workspace without authorization.
+
 1. Check ownership and coordinate with the planner. Record the requested projects, roles and
    values. For permanent changes, prepare an isolated PR touching only
    [`.agent/models.toml`](../supervisor.md#models) or pass the ruling to the planner.
 2. Verify the complete diff against the instruction, preserving other defaults and fallbacks.
-   Use `python3 scripts/loop_models.py` with `show`, `manager` and `reviewer HARNESS` for each builder.
+   Compare the effective harnesses by role before and after the change. Use
+   `python3 scripts/loop_models.py` with `show`, `manager` and `reviewer HARNESS` for each builder.
+   Check the preferred planner at quota and after recovery in isolation. Never exhaust a live
+   subscription or stop a working planner to test fallback.
 3. Follow [normal integration](merge-round.md) with required gates, independent review and the
    merge guard at the reviewed head. Never self-merge. Send evidence to the planner if it owns merges.
 4. Recheck defaults on the merged branch. Report live settings separately. Existing supervisors
