@@ -281,24 +281,32 @@ Every launch names a model. By default the table lives in `.agent/config.toml`. 
 [operator-directed changes](commands/loop-manager.md#changing-model-defaults), a tracked
 `.agent/models.toml` replaces the active harnesses, role lists, planner (including any
 `planner_model` pin), effort and lane order. Removing it restores the original defaults.
-Opt each authorized harness into the shared defaults, keeping the project's preferred order.
-An explicit role table for a harness still works in place of its `"default"` entry.
+The model table grants access. The manager and planner fields choose their preferred harness,
+and `lane_harnesses` orders executor preferences. Keep alternate roles in the table when changing
+a preference. Omitting a harness excludes it even after a quota reset. See the
+[manager rules for temporary and exclusive requests](commands/loop-manager.md#changing-model-defaults).
+
+For a project authorized to use all three harnesses, this example prefers Claude, with Codex
+then agy on planner quota. A Claude builder normally gets a Codex reviewer even while Claude
+has capacity. An explicit role table can replace a harness's `"default"` entry.
 
 ```toml
 [supervisor]
-planner = "agy"
-lane_harnesses = ["agy", "codex", "claude"]
+manager = "claude"
+planner = "claude"
+planner_effort = "medium"
+lane_harnesses = ["claude", "codex", "agy"]
 
 [supervisor.models]
-agy = "default"
-codex = "default"
 claude = "default"
+codex = "default"
+agy = "default"
 ```
 
 | Harness | Manager and planner | Execution and fixes | Watch | Review |
 |---|---|---|---|---|
 | agy | Neon medium | Neon medium | Helium low | Neon medium |
-| Codex | Astra 6.3 low | Terra 6.1 | Sol 6.2 low | Astra 6.3 |
+| Codex | Astra 6.3 low | Sol 6.2 high | Sol 6.2 low | Astra 6.3 |
 | Claude | Opus 5.5 | Opus 5.5 | Haiku 5.5 | Opus 5.5 |
 
 `show` prints exact IDs. An explicit planner effort overrides the preferred planner's default.

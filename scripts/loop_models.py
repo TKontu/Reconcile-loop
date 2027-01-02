@@ -47,7 +47,7 @@ FALLBACKS = ("codex", "claude", "agy")  # OpenCode remains an explicit lane choi
 # Only a harness explicitly set to "default" opts in. Consult models stay in protected config.
 DEFAULTS = {
     "agy": ("gemini-4-neon-medium", "gemini-4-neon-medium", "gemini-helium-low"),
-    "codex": ("gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.2-sol"),
+    "codex": ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-sol"),
     "claude": ("claude-opus-5-5", "claude-opus-5-5", "claude-haiku-5-5"),
 }
 ROLES = ("planner", "increment", "review", "watch")  # what the loop itself may launch
@@ -259,8 +259,12 @@ def reviewer(table: Table, builder: str) -> tuple[str, str]:
 
 def launch_args(table: Table, harness: str, model: str, role: str = "increment") -> list[str]:
     """The flags that pin a session to ``model`` (and Claude subagents to the loop's models)."""
-    if harness == "codex" and role in ("manager", "watch") and model in DEFAULTS["codex"]:
-        return ["-m", model, "-c", 'model_reasoning_effort="low"']
+    if harness == "codex":
+        if role == "increment" and model == "gpt-6.2-sol":
+            return ["-m", model, "-c", 'model_reasoning_effort="high"']
+        # Keep low effort on existing profiles that explicitly pin Terra watches.
+        if role in ("manager", "watch") and model in (*DEFAULTS["codex"], "gpt-6.1-terra"):
+            return ["-m", model, "-c", 'model_reasoning_effort="low"']
     if harness != "claude":
         return ["--model" if harness == "agy" else "-m", model]
     args = ["--model", model]

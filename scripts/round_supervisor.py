@@ -402,7 +402,13 @@ def harness_rules(config: dict[str, Any], unavailable: Sequence[str] = ()) -> st
     for name in order:
         if commands.get(name):
             default = (table.get(name, {}).get("increment") or ["{model}"])[0]
-            lines.append(f"  {name}: {commands[name].replace('{model}', default)}")
+            template = commands[name]
+            # Installed Codex templates call exec directly. Include the same effort as a lane.
+            if (name == "codex" and default != "{model}" and template.startswith("codex exec -m {model} ")
+                    and "model_reasoning_effort" not in template):
+                flags = loop_models.launch_args(table, name, default, "increment")
+                template = template.replace("-m {model}", shlex.join(flags), 1)
+            lines.append(f"  {name}: {template.replace('{model}', default)}")
     return "\n".join(lines) + "\n"
 
 

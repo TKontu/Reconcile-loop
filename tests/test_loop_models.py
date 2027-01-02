@@ -586,7 +586,7 @@ class RoutingTests(unittest.TestCase):
     def test_role_defaults_are_opt_in(self):
         for h, planner, worker, watch in [
             ("agy", "gemini-4-neon-medium", "gemini-4-neon-medium", "gemini-helium-low"),
-            ("codex", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.2-sol"),
+            ("codex", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-sol"),
             ("claude", "claude-opus-5-5", "claude-opus-5-5", "claude-haiku-5-5"),
         ]:
             self.assertEqual(lm.resolve(self.table, h, "planner"), planner)
@@ -600,7 +600,17 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaises(lm.ModelError):
             lm.parse_table({"supervisor": {"models": {"opencode": "default"}}})
 
-    def test_watch_failover_keeps_work_models_out_of_the_watch(self):
+    def test_sol_effort_follows_role_in_pinned_commands(self):
+        for role, effort in (("increment", "high"), ("watch", "low")):
+            cmd = lm.command(self.table, "codex", role, "", ["exec", "task"])
+            self.assertEqual(cmd, ["codex", "exec", "-m", "gpt-6.2-sol", "-c",
+                                   f'model_reasoning_effort="{effort}"', "task"])
+        self.assertEqual(lm.launch_args({}, "codex", "gpt-6.1-terra", "increment"),
+                         ["-m", "gpt-6.1-terra"])
+        self.assertIn('model_reasoning_effort="low"',
+                      lm.launch_args({}, "codex", "gpt-6.1-terra", "watch"))
+
+    def test_watch_failover_keeps_low_effort(self):
         result = lm.subprocess.CompletedProcess
         limit = result([], 1, "", "You've hit your usage limit.")
         _, _, calls = self.dispatch([limit, limit, result([], 0, "ok", "")], "watch")
@@ -654,7 +664,8 @@ class RoutingTests(unittest.TestCase):
                                          result([], 0, "done", "")])
         self.assertEqual((rc, output), (0, "done"))
         self.assertEqual([line[0] for line in lines], ["agy", "codex", "claude"])
-        self.assertIn("gpt-6.1-terra", lines[1])
+        self.assertIn("gpt-6.2-sol", lines[1])
+        self.assertIn('model_reasoning_effort="high"', lines[1])
         self.assertTrue(all(line[-1].endswith("the task") for line in lines))
         self.assertNotIn("--dangerously-skip-permissions", lines[1])
         for rc, text in [(1, "build failed"), (0, "tests cover quota limit reached"),

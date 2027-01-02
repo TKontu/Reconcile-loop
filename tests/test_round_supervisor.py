@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import sys
 import tempfile
 import types
@@ -564,8 +565,9 @@ class StateTests(unittest.TestCase):
         self.assertTrue(sup.step())
         self.assertEqual((sup.t.nudges, sup.t.undelivered), (1, 0))
 
-    def quota_planner(self, models):
-        config = {"supervisor": {"planner": "agy", "models": models, "lane_harnesses": ["agy"]}}
+    def quota_planner(self, models=None, *, config=None):
+        if config is None:
+            config = {"supervisor": {"planner": "agy", "models": models, "lane_harnesses": ["agy"]}}
         for patch in (mock.patch.object(rs, "CONFIG", config), mock.patch.object(rs.time, "sleep"),
                       mock.patch.object(rs.shutil, "which", side_effect=lambda name: name),
                       mock.patch.object(rs, "main_sha", return_value="after")):
@@ -577,7 +579,7 @@ class StateTests(unittest.TestCase):
         herdr.prompt.return_value = (0, "")
         herdr.agent.return_value = None
         sup = self.quiet_supervisor(herdr)
-        sup.extra = ("--only-for-agy",)
+        sup.extra = (f"--only-for-{sup.planner}",)
         sup.pin_model()
         sup.t = tracker(main_at_start="before", no_advance=1)
         sup.tab = "old"
@@ -585,6 +587,40 @@ class StateTests(unittest.TestCase):
         sup.audit_models = mock.Mock()
         sup.log_usage = mock.Mock()
         return sup
+
+    @mock.patch.object(rs.time, "time", return_value=T0 + 600)
+    def test_documented_claude_preference_keeps_goal_and_fallbacks(self, clock):
+        agent = self.tmp / ".agent"
+        agent.mkdir()
+        (agent / "config.toml").write_text(
+            '[goal]\nrepo = "me"\nstatus = "rows.json"\nrefresh = ["update-rows"]\n'
+            '[supervisor.models.claude]\nconsult = "claude-fable-5-2"\n'
+        )
+        (self.tmp / "rows.json").write_text('{"rows":{"r1":{"state":"red","owner":"me"}}}')
+        docs = (ROOT / ".agent/supervisor.md").read_text().split("## Models\n", 1)[1]
+        example = docs.split("```toml\n", 1)[1].split("```", 1)[0]
+        (agent / "models.toml").write_text(example)
+        config = rs.loop_models.load_config(self.tmp)
+        table = rs.loop_models.parse_table(config)
+        sup = self.quota_planner(config=config)
+        self.assertEqual(sup.preferred, ("claude", "claude-opus-5-5"))
+        self.assertEqual(rs.loop_models.manager_default(config, table), sup.preferred)
+        self.assertEqual(rs.loop_models.reviewer(table, "claude")[0], "codex")
+        self.assertTrue(sup.step())
+        self.assertEqual((sup.planner, sup.t.round), ("codex", 4))
+        prompt = sup.herdr.prompt.call_args.args[0]
+        self.assertIn("its red rows now: r1.", prompt)
+        self.assertIn("refresh its status: update-rows", prompt)
+        self.assertIn("Executor harnesses, in order of preference: codex, agy", prompt)
+        self.assertIn("fable-consult", prompt)
+        sup.observe.return_value = obs(700, limited=True, limit_until=T0 + 2000)
+        clock.return_value = T0 + 700
+        self.assertTrue(sup.step())
+        self.assertEqual((sup.planner, sup.t.round), ("agy", 4))
+        clock.return_value = T0 + 301000
+        sup.begin_round(5)
+        self.assertEqual(sup.planner, "claude")
+        self.assertEqual(sup.herdr.start.call_args.kwargs["effort"], "medium")
 
     @mock.patch.object(rs.time, "time", return_value=T0 + 600)
     def test_fallback_planner_gets_its_own_effort_and_early_exit_tries_next(self, clock):
@@ -1351,6 +1387,17 @@ class RepoNameTests(unittest.TestCase):
     def test_harness_rules_are_absent_without_the_key(self):
         self.assertEqual(rs.harness_rules({}), "")
         self.assertEqual(rs.harness_rules({"supervisor": {}}), "")
+
+    def test_codex_executor_template_pins_sol_high(self):
+        template = 'codex exec -m {model} --approve-for-me -C {worktree} "{task}"'
+        sup = {"lane_harnesses": ["codex"], "models": {"codex": "default"},
+               "harness_commands": {"codex": template}}
+        rules = rs.harness_rules({"supervisor": sup})
+        self.assertEqual(shlex.split(rules.split("  codex: ")[-1]),
+                         ["codex", "exec", "-m", "gpt-6.2-sol", "-c",
+                          'model_reasoning_effort="high"', "--approve-for-me", "-C", "{worktree}", "{task}"])
+        sup["models"]["codex"] = {"increment": "gpt-6.1-terra"}
+        self.assertIn(template.replace("{model}", "gpt-6.1-terra"), rs.harness_rules({"supervisor": sup}))
 
     def test_harness_rules_order_fallback_handoff_and_cwd(self):
         cfg = {
