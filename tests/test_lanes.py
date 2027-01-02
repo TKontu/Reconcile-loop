@@ -597,6 +597,14 @@ class CleanupTests(LaneTestCase):
         self.assertNotIn(path, self.world.trees)
         self.assertFalse(any(c[:3] == ["gh", "pr", "list"] for c in self.world.calls))
 
+    def test_a_tree_with_a_keep_marker_is_never_removed(self):
+        path = self.recorded_lane(branch="")
+        self.world.status[path] = "?? run.sh"
+        (Path(path) / lanes.KEEP_MARKER).touch()
+        report = self.cleanup()
+        self.assertIn(f"hold {path} (detached): keep (.reconcile-keep)", report)
+        self.assertIn(path, self.world.trees)
+
     def test_a_recorded_branch_lane_without_a_pr_is_removed_once_pushed(self):
         path = self.recorded_lane()
         self.world.prs.pop("lane/a1")

@@ -38,7 +38,7 @@ is gone or removed in this run and its lane is not carried. A pane that reports 
 a lane path) is attributed to the tab's recorded lane worktree when the record names one and no
 pane reports a lane path. Anything uncertain is held and reported, never forced: ``carried``
 (HANDOFF.md names it), ``detached``, ``detached-unpushed``, ``no-pr``, ``open-pr``, ``dirty``,
-``unpushed``, ``raw-store``, ``busy`` (a process has its cwd inside; ``busy-unknown`` without
+``unpushed``, ``raw-store``, ``keep`` (the tree holds a ``.reconcile-keep`` file), ``busy`` (a process has its cwd inside; ``busy-unknown`` without
 /proc), ``lane <x> <state>`` (its record is not done or recorded), ``active`` and ``foreign`` (a
 pane outside the lane paths and no recorded lane worktree to attribute the tab to). Planner, loop,
 supervisor, manager and review-server tabs are never closed.
@@ -73,6 +73,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# A worktree holding this file is never removed by cleanup, even when a lane record names it as its
+# cwd: shared trees (a suite runner, a checker) that lanes only run in.
+KEEP_MARKER = ".reconcile-keep"
 ROOT = Path(os.environ.get("ROUND_SUPERVISOR_ROOT", Path(__file__).resolve().parents[1]))
 SELF = Path(__file__).resolve()
 LANE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
@@ -866,6 +869,9 @@ def cleanup(
     holds: dict[str, str | None] = {}
     for path, branch in sorted(trees.items()):
         if not lane_path(path):
+            continue
+        if (Path(path) / KEEP_MARKER).exists():  # a shared tree a lane only ran in, never its own
+            holds[path] = f"keep ({KEEP_MARKER})"
             continue
         record = by_cwd.get(path)
         names = [path, Path(path).name, *((record["label"], record["lane"]) if record else ())]
